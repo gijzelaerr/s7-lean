@@ -50,7 +50,7 @@ ORACLE = (
     / ("s7-lean-decode.exe" if sys.platform == "win32" else "s7-lean-decode")
 )
 WIRESHARK = (
-    "https://wiki.wireshark.org/uploads/__moin_import__/attachments/SampleCaptures/"
+    "https://gitlab.com/wireshark/wireshark/-/wikis/uploads/__moin_import__/attachments/SampleCaptures/"
 )
 ICSNPP = (
     "https://raw.githubusercontent.com/cisagov/icsnpp-s7comm/"
