@@ -1,8 +1,15 @@
 name: CI
 
+# Branches run as pull requests only: a push trigger on every branch would run each change twice.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A newer push to a pull request cancels its previous run; main runs to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -18,17 +25,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            native-library: libsnap7.so
-            venv-python: .venv-snap7-latest/bin/python
-          - os: macos-latest
-            native-library: libsnap7.dylib
-            venv-python: .venv-snap7-latest/bin/python
-          - os: windows-latest
-            native-library: snap7.dll
-            venv-python: .venv-snap7-latest/Scripts/python
+        # The account runs at most five macOS jobs at once: pushes to main skip macOS, which the pull request already ran.
+        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
+      - name: Per-platform native library and virtualenv paths
+        run: |
+          case "$RUNNER_OS" in
+            Windows) echo "NATIVE_LIBRARY=snap7.dll"; echo "VENV_PYTHON=.venv-snap7-latest/Scripts/python" ;;
+            macOS) echo "NATIVE_LIBRARY=libsnap7.dylib"; echo "VENV_PYTHON=.venv-snap7-latest/bin/python" ;;
+            *) echo "NATIVE_LIBRARY=libsnap7.so"; echo "VENV_PYTHON=.venv-snap7-latest/bin/python" ;;
+          esac >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: leanprover/lean-action@v1
         with:
@@ -65,17 +71,17 @@ jobs:
           .venv-snap7-pin/bin/python -m pip install "python-snap7 @ git+https://github.com/gijzelaerr/python-snap7@$PYTHON_SNAP7_PIN" pnio-dcp
           .venv-snap7-pin/bin/python integration/fuzz_all.py --seed 1
       - run: python -m venv .venv-snap7-latest
-      - run: ${{ matrix.venv-python }} -m pip install "python-snap7==3.8.0"
-      - run: ${{ matrix.venv-python }} integration/python_snap7_consumer.py
+      - run: $VENV_PYTHON -m pip install "python-snap7==3.8.0"
+      - run: $VENV_PYTHON integration/python_snap7_consumer.py
       - name: Expose lake to Windows Python as a native path
         if: runner.os == 'Windows'
         run: echo "LAKE=$(cygpath -w "$(command -v lake)")" >> "$GITHUB_ENV"
       - run: python integration/run.py
       - run: python integration/cli_smoke.py
       - run: python integration/native_snap7_build.py
-      - run: python integration/native_snap7.py --library ".lake/native-snap7/${{ matrix.native-library }}"
-      - run: python integration/native_client_requests.py --library ".lake/native-snap7/${{ matrix.native-library }}" --check
-      - run: python integration/native_client_chunks.py --library ".lake/native-snap7/${{ matrix.native-library }}" --check
+      - run: python integration/native_snap7.py --library ".lake/native-snap7/$NATIVE_LIBRARY"
+      - run: python integration/native_client_requests.py --library ".lake/native-snap7/$NATIVE_LIBRARY" --check
+      - run: python integration/native_client_chunks.py --library ".lake/native-snap7/$NATIVE_LIBRARY" --check
 
   tla:
     name: TLA+ models (TLC)
