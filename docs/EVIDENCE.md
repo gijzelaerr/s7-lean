@@ -230,9 +230,9 @@ conversations outside the fixed reconnect matrix, with `--seed`/`--case` replay.
 Neither layer proves full IO equivalence, cancellation or remote write effects.
 See the [recorded fuzz coverage and replay limits](../reports/session-fuzz-2026-09-24.md).
 
-Public typed SZL and force-table parsers now validate caller-constructed record
+Public typed SZL and process-image-partition parsers now validate caller-constructed record
 extents as well as transport-decoded inputs. Advanced decoder contracts and
-exhaustive boundary tests cover block counts/lists/info and force records without
+exhaustive boundary tests cover block counts/lists/info and process-image-partition records without
 inventing restrictions on opaque fields. See the
 [advanced audit and retained limitations](../reports/advanced-decoder-evidence-2026-09-24.md).
 Block metadata now exposes the compact subtype separately, validates the returned

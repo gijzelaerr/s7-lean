@@ -31,7 +31,7 @@ The client covers the classic S7 surface:
   information, protection, CPU state), the PLC clock, hot and cold start, stop, and session
   passwords.
 - **Blocks:** counts, lists and metadata, MC7 and full uploads, PLC-driven downloads,
-  delete, compress, RAM-to-ROM copy, the force table and process-image overrides, and a
+  delete, compress, RAM-to-ROM copy, process-image partition assignments (SZL 0x0025) and process-image overrides, and a
   validated raw exchange.
 - **Modelled with proofs, not used by the client:** PLC4X and nodeS7 tag addresses, LOGO!
   VM addresses, partner BSEND frames and the layout of standard-access data blocks.

@@ -311,9 +311,12 @@ def runIntegration (host portString : String) (testReconnect : Bool := false) : 
     let mc7 ← client.upload .dataBlock 1
     unless mc7.size == 4096 && mc7.extract 0 4 == bytes #[0xaa, 0xbb, 0xcc, 0xdd] do
       throw <| IO.userError "fragmented MC7 upload returned the wrong data"
-    let forces ← client.readForceTable
-    unless forces.size == 2 && forces[0]!.areaCode == 0x81 && forces[0]!.value do
-      throw <| IO.userError "force-table parsing mismatch"
+    let partitions ← client.readProcessImagePartitions
+    unless partitions == #[{ partition := 0, usage := 3, ob := 1 }, { partition := 1, usage := 3, ob := 35 }] do
+      throw <| IO.userError "process-image-partition parsing mismatch"
+    let ob35 ← client.readProcessImagePartitions (some 35)
+    unless ob35 == #[{ partition := 1, usage := 3, ob := 35 }] do
+      throw <| IO.userError "process-image-partition OB selection mismatch"
     client.forceBit .processOutputs 8 3 true
     unless (← client.outputsRead 8 1) == bytes #[8] do
       throw <| IO.userError "process-image bit override failed"

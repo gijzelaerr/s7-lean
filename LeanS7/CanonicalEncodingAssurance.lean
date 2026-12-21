@@ -926,7 +926,7 @@ derives `DecidableEq` for the result types it compares. -/
 
 deriving instance DecidableEq for TPKT.Frame, S7.Job, S7.Response, S7.SetupCommunication,
   S7.StartUploadResponse, S7.UserDataResponse, S7.PlcDateTime, S7.BlockCounts, S7.BlockInfo,
-  S7.CpuState, S7.ForceEntry, S7.ReadItemResult
+  S7.CpuState, S7.ProcessImagePartition, S7.ReadItemResult
 
 namespace Witness
 
@@ -1171,16 +1171,15 @@ theorem S7.parseCpuState_not_injective :
       bytes #[0, 0, 0, 1] ≠ bytes #[0, 0, 0, 2] := by
   decide +kernel
 
-/-- A force-table entry's value byte is read only up to zero/non-zero, and its last
-    word is not read. -/
-theorem S7.decodeForceTable_not_injective :
-    (S7.decodeForceTable { id := 0x0025, index := 0, recordLength := 8, recordCount := 1,
-                           data := bytes #[0, 0x84, 0, 0, 3, 1, 0, 0] }).toOption =
-      some #[{ areaCode := 0x84, byteOffset := 0, bit := 3, value := true }] ∧
-      (S7.decodeForceTable { id := 0x0025, index := 0, recordLength := 8, recordCount := 1,
-                             data := bytes #[0, 0x84, 0, 0, 3, 2, 0xff, 0xff] }).toOption =
-      some #[{ areaCode := 0x84, byteOffset := 0, bit := 3, value := true }] ∧
-      bytes #[0, 0x84, 0, 0, 3, 1, 0, 0] ≠ bytes #[0, 0x84, 0, 0, 3, 2, 0xff, 0xff] := by
+/-- A process-image-partition record's fourth (reserved) byte is not read. -/
+theorem S7.decodeProcessImagePartitions_not_injective :
+    (S7.decodeProcessImagePartitions { id := 0x0025, index := 0, recordLength := 4, recordCount := 1,
+                                       data := bytes #[0, 3, 1, 0] }).toOption =
+      some #[{ partition := 0, usage := 3, ob := 1 }] ∧
+      (S7.decodeProcessImagePartitions { id := 0x0025, index := 0, recordLength := 4, recordCount := 1,
+                                         data := bytes #[0, 3, 1, 0xff] }).toOption =
+      some #[{ partition := 0, usage := 3, ob := 1 }] ∧
+      bytes #[0, 3, 1, 0] ≠ bytes #[0, 3, 1, 0xff] := by
   decide +kernel
 
 /-- STRING does not read its unused capacity. -/

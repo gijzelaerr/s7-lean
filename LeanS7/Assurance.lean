@@ -437,7 +437,7 @@ structure CoreProtocolAssurance : Prop where
   blockCountsExtent : ∀ payload result, S7.decodeBlockCounts payload = .ok result → payload.size = 28
   blockEntriesAlignment : ∀ payload result, S7.decodeBlockEntries payload = .ok result → payload.size % 4 = 0
   blockInfoExtent : ∀ payload result, S7.decodeBlockInfo payload = .ok result → payload.size = 78
-  forceTableExtent : ∀ szl result, S7.decodeForceTable szl = .ok result →
+  processImagePartitionsExtent : ∀ szl result, S7.decodeProcessImagePartitions szl = .ok result →
     szl.data.size = szl.recordLength.toNat * szl.recordCount.toNat
 
 /-- The implementation satisfies the complete formal contract stated by
@@ -577,6 +577,6 @@ theorem coreProtocolAssurance : CoreProtocolAssurance := by
   · exact S7.decodeBlockCounts_extent
   · exact S7.decodeBlockEntries_alignment
   · exact S7.decodeBlockInfo_extent
-  · exact S7.decodeForceTable_extent
+  · exact S7.decodeProcessImagePartitions_extent
 
 end LeanS7
