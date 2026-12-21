@@ -135,6 +135,14 @@ def main() -> int:
                 )
             else:
                 seeds.append({"kind": kind, "arguments": arguments})
+    # Every fixed conversation of server_fuzz (what a native Snap7 client relies on), whichever
+    # lines spread() picked.
+    sys.path.insert(0, str(ROOT / "integration"))
+    server_fuzz = importlib.import_module("server_fuzz")
+    for line, _ in server_fuzz.snap7_conversations():
+        pinned = {"kind": "serverjob", "arguments": line.split(" ")[1:]}
+        if pinned not in seeds:
+            seeds.append(pinned)
     OUTPUT.write_text(
         json.dumps({"seeds": seeds}, indent=1) + "\n", encoding="utf-8", newline="\n"
     )

@@ -414,9 +414,14 @@ def control_job(
     if kind == 4:
         return protocol.build_end_upload_request(rng.choice([1, 1, 2]))
     if kind == 5:
-        size = rng.choice([0, 1, 2, 5, 40, 100, 500])
+        global DOWNLOAD_PAYLOAD
+        number = rng.choice([*dbs, 7])
+        if rng.random() < 0.5:
+            DOWNLOAD_PAYLOAD = bytes(rng.choice([0, 1, 2, 5, 40, 100, 500]))
+        else:
+            DOWNLOAD_PAYLOAD = download_block(rng, number)
         return protocol.build_download_request(
-            rng.choice([0x41, 0x41, 0x38]), rng.choice([*dbs, 7]), bytes(size)
+            rng.choice([0x41, 0x41, 0x38]), number, DOWNLOAD_PAYLOAD
         )
     if kind == 6:
         # request download with odd number text
@@ -440,19 +445,121 @@ def control_job(
     )
 
 
+# The bytes of the last download request control_job built, which the client's answers send.
+DOWNLOAD_PAYLOAD = b""
+
+
+def download_block(rng: random.Random, number: int) -> bytes:
+    """A DB block as an upload returns it (compact header, MC7 code, footer), sometimes with a
+    header that does not describe it, which the server stores as plain bytes."""
+    mc7 = rng.choice([0, 1, 4, 40, 100, 120, 500])
+    header = bytearray([0, 0, 1, 0, 5, 0x0A]) + struct.pack(
+        ">HI", number, 36 + mc7 + 56
+    )
+    header += bytes(22) + struct.pack(">H", mc7)
+    if rng.random() < 0.25:
+        header[rng.choice([2, 4, 34, 35])] ^= rng.choice([1, 0x10])
+    code = bytes(rng.randrange(256) for _ in range(mc7))
+    return bytes(header) + code + bytes(rng.choice([0, 56]))
+
+
 def download_answer(
     rng: random.Random, request: bytes, sent: int, total: int
 ) -> tuple[bytes, int]:
-    """The client's ACK_DATA to a PLC fragment or end request, sometimes wrong."""
+    """The client's ACK_DATA to a PLC fragment or end request, sometimes wrong: the bytes of the
+    requested download where it has them, random ones otherwise."""
     sequence = int.from_bytes(request[4:6], "big") + rng.choice([0, 0, 0, 0, 0, 1])
     if request[10] == 0x1C:
         return S7Protocol.build_download_ended_response(sequence & 0xFFFF), sent
     size = min(total - sent, rng.choice([1, 2, 100, 462, 463, 1000]))
     is_last = sent + size >= total if rng.random() < 0.9 else rng.random() < 0.5
+    if len(DOWNLOAD_PAYLOAD) >= sent + size and rng.random() < 0.9:
+        fragment = DOWNLOAD_PAYLOAD[sent : sent + size]
+    else:
+        fragment = bytes(rng.randrange(256) for _ in range(size))
     pdu = S7Protocol.build_download_fragment_response(
-        sequence & 0xFFFF, is_last, bytes(rng.randrange(256) for _ in range(size))
+        sequence & 0xFFFF, is_last, fragment
     )
     return pdu, sent + size
+
+
+def _conversation(
+    cpu: int, areas: list[tuple[int, int, bool, bytes]], jobs: list[bytes]
+) -> tuple[str, str]:
+    """A serverjob line for `jobs` and python-snap7's answer, with each download fragment and end
+    request answered in order by the client (the block of the last download request, in fragments of
+    at most 462 bytes)."""
+    clock = _clock_text(_FixedClock.reading)
+    server = new_server(cpu, areas)
+    pdus: list[bytes] = []
+    sent: list[str] = []
+    queue = list(jobs)
+    block = b""
+    offset = 0
+    pending: bytes | None = None
+    while queue or pending is not None:
+        if pending is not None:
+            sequence = int.from_bytes(pending[4:6], "big")
+            if pending[10] == 0x1C:
+                pdu = S7Protocol.build_download_ended_response(sequence)
+            else:
+                fragment = block[offset : offset + 462]
+                offset += len(fragment)
+                pdu = S7Protocol.build_download_fragment_response(
+                    sequence, offset == len(block), fragment
+                )
+        else:
+            pdu = queue.pop(0)
+            if pdu[10] == 0x1A:
+                block, offset = DOWNLOAD_BLOCKS[pdu], 0
+        frames = python_turn(server, pdu)
+        pending = next((f for f in frames if f[1] == 1 and f[10] in (0x1B, 0x1C)), None)
+        pdus.append(pdu)
+        sent.append("+".join(f.hex() for f in frames) or "-")
+    after = [
+        (c, i, ro, bytes(server.memory_areas[(S7Area(c), i)])) for c, i, ro, _ in areas
+    ]
+    line = f"serverjob {cpu} {clock} {_show(areas)} " + ",".join(
+        p.hex() or "-" for p in pdus
+    )
+    return line, f"accept {';'.join(sent)} {int(server.cpu_state)} {_show(after)}"
+
+
+# Download requests of snap7_conversations() and the block each sends.
+DOWNLOAD_BLOCKS: dict[bytes, bytes] = {}
+
+
+def snap7_conversations() -> list[tuple[str, str]]:
+    """Fixed conversations of what a native Snap7 client relies on: the SZL list with its header,
+    the diagnostic buffer, a full upload (header, MC7 code, footer) and that block downloaded back
+    into its DB, into a DB too small for its MC7 code, and as plain bytes."""
+    protocol = S7Protocol()
+    db = bytes(range(40))
+    block = (
+        bytes([0, 0, 1, 0, 5, 0x0A]) + struct.pack(">HI", 1, 36 + 40 + 56) + bytes(22)
+    )
+    block += struct.pack(">H", 40) + db + bytes(56)
+    areas = [
+        (int(S7Area.DB), 1, False, bytes(40)),
+        (int(S7Area.DB), 2, False, bytes(16)),
+    ]
+    conversations = []
+    szl = [
+        protocol.build_read_szl_request(0x0000, 0),
+        protocol.build_read_szl_request(0x00A0, 0),
+    ]
+    conversations.append(_conversation(8, [(int(S7Area.DB), 1, False, db)], szl))
+    upload = [
+        protocol.build_start_upload_request(0x41, 1),
+        protocol.build_upload_request(1),
+        protocol.build_end_upload_request(1),
+    ]
+    conversations.append(_conversation(8, [(int(S7Area.DB), 1, False, db)], upload))
+    for number, data in ((1, block), (2, block), (1, db[:20])):
+        request = protocol.build_download_request(0x41, number, data)
+        DOWNLOAD_BLOCKS[request] = data
+        conversations.append(_conversation(4, areas, [request]))
+    return conversations
 
 
 def main() -> int:
@@ -467,6 +574,9 @@ def main() -> int:
 
     lines: list[str] = []
     expected: list[str] = []
+    for line, answer in snap7_conversations():
+        lines.append(line)
+        expected.append(answer)
     for _ in range(args.count):
         areas = _areas(rng)
         cpu = rng.choice([0, 4, 8])

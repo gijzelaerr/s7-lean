@@ -30,8 +30,8 @@ byte (`writeBit_keeps`), and the reply to a one-item byte read of a registered r
 ACK_DATA the client's decoder expects, carrying exactly the stored bytes (`handle_read`).
 
 USER_DATA jobs (`handleUserData`, `_handle_userdata`) answer block lists and block info for the
-registered DBs, the SZL lists python-snap7 fixes (0x0000, 0x0011, 0x001C, 0x0131, 0x0232 and
-0x0424 with the CPU state), the clock (`now`, the reading `datetime.now()` would give) and
+registered DBs, the SZL lists python-snap7 fixes (0x0000 with its partial-list header, 0x0011, 0x001C,
+the one-record diagnostic buffer 0x00A0, 0x0131, 0x0232 and 0x0424 with the CPU state), the clock (`now`, the reading `datetime.now()` would give) and
 password requests. Proved: every USER_DATA job is answered with a well-framed USER_DATA reply
 (`handleUserData_reply`) and changes no state (`handle_userData_state`); the SZL record lists
 are as long as their headers say (`szlData_records`); block info is 78 bytes
@@ -42,13 +42,16 @@ carries the error code in the parameter error field (gijzelaerr/python-snap7#104
 
 PLC control sets the CPU to RUN for every job but compress, copy RAM to ROM and delete block
 (`controlStarts_delete`); PLC stop sets STOP. Block numbers and download sizes are ASCII digits
-only (`asciiInt`). Upload sends the DB behind a 36-byte
-compact header in fragments of at most 462 bytes, never past the block (`upload_offset`).
+only (`asciiInt`). Upload sends the DB as a block: a 36-byte compact header, the DB bytes as
+its MC7 code and a 56-byte footer (`blockFooterSize`, Snap7's `TS7BlockFooter`), in fragments
+of at most 462 bytes, never past the block (`upload_offset`). A download larger than its DB is
+accepted when its MC7 code fits; a downloaded block (`isBlock`) stores its MC7 code, other bytes
+are stored as they are (`downloadedBytes`).
 Download is driven by the server: it asks for each fragment with a job of its own and checks
 the client's ACK_DATA. Proved: while a download runs every other job is refused and changes
 nothing (`handle_download_busy`); the received bytes only grow, never past the declared size
 (`downloadResponse_bound`); and the DB changes only when the download ends, to exactly the
-received bytes (`downloadResponse_store`).
+received bytes or the MC7 code of the received block (`downloadResponse_store`).
 -/
 
 namespace LeanS7.Server
@@ -375,7 +378,9 @@ def szlData (cpu : UInt8) (id : Nat) : Option (List UInt8) :=
     let event := if cpu = 8 then 0x4302 else if cpu = 4 then 0x4304 else 0
     some (be16 20 ++ be16 1 ++ be16 event ++ [0xFF, cpu] ++ List.replicate 16 0)
   else if id = 0x0000 then
-    some [0x00, 0x00, 0x00, 0x11, 0x00, 0x1C, 0x01, 0x31, 0x02, 0x32, 0x04, 0x24]
+    some (be16 2 ++ be16 7 ++ [0x00, 0x00, 0x00, 0x11, 0x00, 0x1C, 0x00, 0xA0, 0x01, 0x31, 0x02, 0x32, 0x04, 0x24])
+  else if id = 0x00A0 then
+    some (be16 20 ++ be16 1 ++ be16 0x4302 ++ List.replicate 10 0 ++ [0x24, 0x01, 0x01, 0, 0, 0, 0, 0x02])
   else none
 
 /-- `_build_userdata_error_response`: the request's group, subfunction and sequence (0 where its
@@ -532,6 +537,8 @@ structure Download where
   blockNum : Nat
   data : List UInt8
   maxSize : Int
+  /-- The MC7 size the request declared. -/
+  mc7 : Int
   phase : Phase
   sequence : Nat
   deriving DecidableEq, Repr
@@ -545,6 +552,9 @@ structure State where
   download : Option Download := none
   deriving Repr
 
+/-- The footer an uploaded block ends with (`BLOCK_FOOTER_SIZE`: Snap7's `TS7BlockFooter`). -/
+def blockFooterSize : Nat := 56
+
 /-- `_handle_start_upload`. -/
 def startUpload (s : State) (sequence : Nat) (p : List UInt8) : List UInt8 × State :=
   if !(p.length = 18 ∧ p.getD 0 0 = 0x1D ∧ p.getD 8 0 = 9 ∧ p.getD 9 0 = 0x5F ∧ p.getD 10 0 = 0x30 ∧
@@ -556,14 +566,15 @@ def startUpload (s : State) (sequence : Nat) (p : List UInt8) : List UInt8 × St
     match lookup s.mem 0x84 num.toNat with
     | none => (errorReply sequence 0xD209, s)
     | some a =>
-      (ackData sequence ([0x1D, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0] ++ digits5 (a.data.length + 36)) [],
+      (ackData sequence ([0x1D, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0] ++ digits5 (36 + a.data.length + blockFooterSize)) [],
         { s with upload := some ⟨num.toNat, 0⟩ })
 
-/-- The 36-byte compact block header the first upload fragment starts with; `none` where
-`struct.pack_into` raises. -/
+/-- The 36-byte compact block header the first upload fragment starts with, for `size` bytes of
+MC7 code and the footer; `none` where `struct.pack_into` raises. -/
 def compactHeader (blockNum size : Nat) : Option (List UInt8) :=
   if blockNum > 65535 ∨ size > 65535 then none else
-  some ([0, 0, 1, 0, 5, 0x0A] ++ be16 blockNum ++ Partner.be32 (size + 36) ++ List.replicate 22 0 ++ be16 size)
+  some ([0, 0, 1, 0, 5, 0x0A] ++ be16 blockNum ++ Partner.be32 (36 + size + blockFooterSize) ++ List.replicate 22 0 ++
+    be16 size)
 
 /-- `_handle_upload`. -/
 def upload (s : State) (sequence : Nat) (p : List UInt8) : List UInt8 × State :=
@@ -571,8 +582,9 @@ def upload (s : State) (sequence : Nat) (p : List UInt8) : List UInt8 × State :
   | none => (errorReply sequence 0x8104, s)
   | some u =>
     if !(p.length = 8 ∧ p.getD 0 0 = 0x1E ∧ p.getD 7 0 = 1) then (errorReply sequence 0x8104, s) else
-    let block := match lookup s.mem 0x84 u.blockNum with | some a => a.data | none => []
-    let header := if u.offset = 0 then compactHeader u.blockNum block.length else some []
+    let code := match lookup s.mem 0x84 u.blockNum with | some a => a.data | none => []
+    let block := code ++ List.replicate blockFooterSize 0
+    let header := if u.offset = 0 then compactHeader u.blockNum code.length else some []
     match header with
     | none => (errorReply sequence 0x8000, s)
     | some h =>
@@ -591,7 +603,7 @@ def endUpload (s : State) (sequence : Nat) (p : List UInt8) : List UInt8 × Stat
     match lookup s.mem 0x84 u.blockNum with
     | none => (errorReply sequence 0x8000, s)
     | some a =>
-      if u.offset < a.data.length then (errorReply sequence 0x8104, s)
+      if u.offset < a.data.length + blockFooterSize then (errorReply sequence 0x8104, s)
       else (ackData sequence [0x1F] [], { s with upload := none })
 
 /-- `_handle_request_download`. -/
@@ -604,8 +616,9 @@ def requestDownload (s : State) (sequence : Nat) (p dataSec : List UInt8) : List
     match lookup s.mem 0x84 num.toNat with
     | none => (errorReply sequence 0x8104, s)
     | some a =>
-      if declared > a.data.length ∨ mc7 > declared then (errorReply sequence 0x8104, s)
-      else (ackData sequence [0x1A] [], { s with download := some ⟨num.toNat, [], declared, .startAck, sequence⟩ })
+      if mc7 > declared ∨ ¬(declared ≤ a.data.length ∨ (mc7 ≤ a.data.length ∧ declared ≥ mc7 + 36)) then
+        (errorReply sequence 0x8104, s)
+      else (ackData sequence [0x1A] [], { s with download := some ⟨num.toNat, [], declared, mc7, .startAck, sequence⟩ })
   | _, _, _ => (errorReply sequence 0x8104, s)
 
 /-- `_build_download_service_request`: the job the server sends to ask for the next fragment
@@ -624,12 +637,24 @@ def checkAck (d : Download) (pdu : List UInt8) : Option (List UInt8 × List UInt
       val16 (pdu.getD 10 0) (pdu.getD 11 0) ≠ 0 ∨ pdu.length ≠ 12 + pl + dl then none
   else some ((pdu.drop 12).take pl, pdu.drop (12 + pl))
 
+/-- `_is_block`: downloaded bytes that are a DB block, a compact header (format 1, language DB)
+declaring `mc7` bytes of MC7 code, which the bytes hold after the header. -/
+def isBlock (data : List UInt8) (mc7 : Int) : Bool :=
+  decide ((data.length : Int) ≥ 36 + mc7) && data.getD 2 0 == 1 && data.getD 4 0 == 5 &&
+    decide ((val16 (data.getD 34 0) (data.getD 35 0) : Int) = mc7)
+
+/-- What a download stores at the start of its DB: the MC7 code of a block, other bytes as they are. -/
+def downloadedBytes (d : Download) : List UInt8 :=
+  if isBlock d.data d.mc7 then (d.data.drop 36).take d.mc7.toNat else d.data
+
 /-- The acknowledgement of DOWNLOAD_ENDED: the areas with the download stored. -/
 def finishStep (m : Memory) (d : Download) (params data : List UInt8) : Option Memory :=
   if params ≠ [0x1C] ∨ data ≠ [] then none else
   match lookup m 0x84 d.blockNum with
   | none => none
-  | some _ => if (d.data.length : Int) ≠ d.maxSize then none else some (update m 0x84 d.blockNum fun b => replaceAt b 0 d.data)
+  | some a =>
+    if (d.data.length : Int) ≠ d.maxSize ∨ (downloadedBytes d).length > a.data.length then none
+    else some (update m 0x84 d.blockNum fun b => replaceAt b 0 (downloadedBytes d))
 
 /-- A DOWNLOAD_BLOCK acknowledgement with one fragment: the download with it appended. -/
 def fragmentStep (d : Download) (params data : List UInt8) : Option Download :=
@@ -933,12 +958,12 @@ theorem place_length (data w : List UInt8) (offset : Nat) (h : offset + w.length
     (place data offset w).length = data.length := by
   simp [place, replaceAt]; omega
 
-/-- The record lists of SZL 0x0011, 0x0131, 0x0232 and 0x0424 are as long as their headers
-(record length, record count) say. -/
+/-- The record lists of SZL 0x0000, 0x0011, 0x00A0, 0x0131, 0x0232 and 0x0424 are as long as their
+headers (record length, record count) say. -/
 theorem szlData_records (cpu : UInt8) (id : Nat) (d : List UInt8) (h : szlData cpu id = some d)
-    (hid : id = 0x0011 ∨ id = 0x0131 ∨ id = 0x0232 ∨ id = 0x0424) :
+    (hid : id = 0x0000 ∨ id = 0x0011 ∨ id = 0x00A0 ∨ id = 0x0131 ∨ id = 0x0232 ∨ id = 0x0424) :
     d.length = 4 + val16 (d.getD 0 0) (d.getD 1 0) * val16 (d.getD 2 0) (d.getD 3 0) := by
-  rcases hid with rfl | rfl | rfl | rfl <;> simp [szlData] at h <;> subst h
+  rcases hid with rfl | rfl | rfl | rfl | rfl | rfl <;> simp [szlData] at h <;> subst h
   all_goals simp [padTo_length, be16, val16, Partner.be32]
 
 /-- Block info is the 78-byte `TResDataBlockInfo`. -/
@@ -1012,16 +1037,18 @@ theorem handle_download_busy (now : Clock) (s : State) (pdu : List UInt8) (h : s
 
 theorem finishStep_some (m m' : Memory) (d : Download) (params data : List UInt8)
     (h : finishStep m d params data = some m') :
-    (d.data.length : Int) = d.maxSize ∧ m' = update m 0x84 d.blockNum (fun b => replaceAt b 0 d.data) := by
+    (d.data.length : Int) = d.maxSize ∧ m' = update m 0x84 d.blockNum (fun b => replaceAt b 0 (downloadedBytes d)) := by
   unfold finishStep at h
   by_cases h1 : params ≠ [0x1C] ∨ data ≠ []
   · simp [h1] at h
   · rw [if_neg h1] at h
     split at h
     · cases h
-    · by_cases h2 : (d.data.length : Int) ≠ d.maxSize
-      · simp [h2] at h
+    · rename_i a _
+      by_cases h2 : (d.data.length : Int) ≠ d.maxSize ∨ (downloadedBytes d).length > a.data.length
+      · simp only [h2, ↓reduceIte] at h; cases h
       · simp only [h2, ↓reduceIte, Option.some.injEq] at h
+        simp only [not_or] at h2
         exact ⟨by omega, h.symm⟩
 
 theorem fragmentStep_some (d d' : Download) (params data : List UInt8) (h : fragmentStep d params data = some d') :
@@ -1051,12 +1078,12 @@ theorem fragmentStep_some (d d' : Download) (params data : List UInt8) (h : frag
   · cases h
 
 /-- A download is stored only when it ends: the reply that stores it is no reply at all, comes
-only after the end request, and writes exactly the received bytes, all `maxSize` of them, at the
-start of the DB. -/
+only after the end request, all `maxSize` bytes received, and writes exactly what they hold
+(`downloadedBytes`: the bytes, or a block's MC7 code) at the start of the DB. -/
 theorem downloadResponse_store (s s' : State) (pdu : List UInt8) (d : Download)
     (hd : s.download = some d) (h : downloadResponse s pdu = (none, s')) :
     d.phase = .finish ∧ (d.data.length : Int) = d.maxSize ∧ s'.download = none ∧
-      s'.mem = update s.mem 0x84 d.blockNum (fun b => replaceAt b 0 d.data) := by
+      s'.mem = update s.mem 0x84 d.blockNum (fun b => replaceAt b 0 (downloadedBytes d)) := by
   unfold downloadResponse at h
   simp only [hd] at h
   cases hc : checkAck d pdu with
@@ -1105,10 +1132,11 @@ theorem downloadResponse_bound (s s' : State) (pdu : List UInt8) (reply : Option
       | none => simp only [hf, Prod.mk.injEq] at h; rw [← h.2] at hd'; cases hd'
       | some m' => simp only [hf, Prod.mk.injEq] at h; rw [← h.2] at hd'; cases hd'
 
-/-- An upload never runs past the block it reads. -/
+/-- An upload never runs past the block it reads (the DB bytes and the footer). -/
 theorem upload_offset (s s' : State) (sequence : Nat) (p b : List UInt8) (u u' : Upload) (a : Area)
-    (hu : s.upload = some u) (ha : lookup s.mem 0x84 u.blockNum = some a) (hoff : u.offset ≤ a.data.length)
-    (h : upload s sequence p = (b, s')) (hu' : s'.upload = some u') : u'.offset ≤ a.data.length := by
+    (hu : s.upload = some u) (ha : lookup s.mem 0x84 u.blockNum = some a)
+    (hoff : u.offset ≤ a.data.length + blockFooterSize)
+    (h : upload s sequence p = (b, s')) (hu' : s'.upload = some u') : u'.offset ≤ a.data.length + blockFooterSize := by
   unfold upload at h
   simp only [hu, ha] at h
   split at h
@@ -1118,7 +1146,7 @@ theorem upload_offset (s s' : State) (sequence : Nat) (p b : List UInt8) (u u' :
     · cases h
       simp only [Option.some.injEq] at hu'
       subst hu'
-      simp only [List.length_take, List.length_drop]
+      simp only [List.length_take, List.length_drop, List.length_append, List.length_replicate]
       omega
 
 end LeanS7.Server
