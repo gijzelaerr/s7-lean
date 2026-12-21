@@ -3,11 +3,13 @@ name: Real captures
 # Optional, scheduled evidence check: replays public captures of real Siemens
 # controllers through the Lean codecs. It downloads the captures (SHA-256 pinned) from
 # their public locations, so a failure can mean a pinned hash changed or a source moved,
-# not only a codec regression. It is not run on pull requests.
+# not only a codec regression. Pull requests run it only when they change it.
 
 "on":
   schedule:
     - cron: "41 4 * * 1"
+  pull_request:
+    paths: [integration/real_captures.py, .github/workflows/real-captures.yml]
   workflow_dispatch:
 
 permissions:
