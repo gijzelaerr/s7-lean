@@ -36,12 +36,12 @@ private def entryRecord (index : Nat) : ByteArray :=
 
 private def blockInfo : ByteArray := bytes <| (List.range 78).toArray.map UInt8.ofNat
 
-private def forceRecord (bit value : UInt8) : ByteArray :=
-  bytes #[0x12, 0x34, 0xab, 0xcd, bit, value, 0xa5, 0x5a]
+private def partitionRecord (partition usage : UInt8) : ByteArray :=
+  bytes #[partition, usage, 0x3d, 0xa5]
 
-private def forceSzl (data : ByteArray) : S7.Szl := {
-  id := 0x0025, index := 0, recordLength := 8,
-  recordCount := UInt16.ofNat (data.size / 8), data
+private def partitionSzl (data : ByteArray) : S7.Szl := {
+  id := 0x0025, index := 0, recordLength := 4,
+  recordCount := UInt16.ofNat (data.size / 4), data
 }
 
 private def orderCodeRecord (index : UInt16) (text : String) (tail : Array UInt8) : ByteArray :=
@@ -166,33 +166,39 @@ def run : IO Unit := do
       match S7.encodeGetBlockInfo 0x1234 blockType number with
       | .ok actual => check (actual == expected) "native block-info ASCII number precedes final A"
       | .error err => throw <| IO.userError s!"block-info golden encoding rejected: {repr err}"
-  for bit in [:256] do
-    for value in [:256] do
-      let wire := forceRecord (UInt8.ofNat bit) (UInt8.ofNat value)
-      let actual := S7.decodeForceTable (forceSzl wire)
-      if bit <= 7 then
-        let expected : S7.ForceEntry := {
-          areaCode := 0x1234, byteOffset := 0xabcd, bit := UInt8.ofNat bit, value := value != 0
-        }
-        check (isExpected actual #[expected]) "force-table bit/value"
-      else
-        check (rejected actual) "force-table invalid bit"
-  let force := forceRecord 3 1 ++ forceRecord 7 0
-  check (isExpected (S7.decodeForceTable (forceSzl force)) #[
-    { areaCode := 0x1234, byteOffset := 0xabcd, bit := 3, value := true },
-    { areaCode := 0x1234, byteOffset := 0xabcd, bit := 7, value := false }]) "force-table order"
-  for size in [:force.size] do
-    if size % 8 != 0 then
-      check (rejected <| S7.decodeForceTable (forceSzl (force.extract 0 size))) "partial force entry"
-  for id in [0, 0x24, 0x26, 0xffff] do
-    check (rejected <| S7.decodeForceTable { forceSzl force with id }) "wrong force-table SZL"
-  check (isExpected (S7.decodeForceTable (forceSzl ByteArray.empty)) #[]) "empty force-table"
-  for recordLength in [0, 1, 7, 9, 16, 65535] do
-    check (rejected <| S7.decodeForceTable { forceSzl force with recordLength })
-      "inconsistent public force-table record length"
+  for partition in [:256] do
+    for usage in [:256] do
+      let wire := partitionRecord (UInt8.ofNat partition) (UInt8.ofNat usage)
+      let expected : S7.ProcessImagePartition :=
+        { partition := UInt8.ofNat partition, usage := UInt8.ofNat usage, ob := 0x3d }
+      check (isExpected (S7.decodeProcessImagePartitions (partitionSzl wire)) #[expected])
+        "process-image-partition partition/usage"
+  let records := partitionRecord 0 3 ++ partitionRecord 7 0x0c
+  check (isExpected (S7.decodeProcessImagePartitions (partitionSzl records)) #[
+    { partition := 0, usage := 3, ob := 0x3d },
+    { partition := 7, usage := 0x0c, ob := 0x3d }]) "process-image-partition order"
+  for size in [:records.size] do
+    if size % 4 != 0 then
+      check (rejected <| S7.decodeProcessImagePartitions (partitionSzl (records.extract 0 size)))
+        "partial process-image-partition record"
+  for id in [0x0125, 0x0225] do
+    check (isExpected (S7.decodeProcessImagePartitions { partitionSzl records with id }) #[
+      { partition := 0, usage := 3, ob := 0x3d },
+      { partition := 7, usage := 0x0c, ob := 0x3d }]) "process-image-partition SZL extract"
+  for id in [0, 0x24, 0x26, 0x0f25, 0x0325, 0xffff] do
+    check (rejected <| S7.decodeProcessImagePartitions { partitionSzl records with id })
+      "wrong process-image-partition SZL"
+  check (isExpected (S7.decodeProcessImagePartitions (partitionSzl ByteArray.empty)) #[])
+    "empty process-image-partition list"
+  check (rejected <| S7.decodeProcessImagePartitions
+      { id := 0x0025, index := 0, recordLength := 8, recordCount := 1, data := records })
+    "eight-byte process-image-partition records"
+  for recordLength in [0, 1, 3, 5, 8, 65535] do
+    check (rejected <| S7.decodeProcessImagePartitions { partitionSzl records with recordLength })
+      "inconsistent public process-image-partition record length"
   for recordCount in [0, 1, 3, 65535] do
-    check (rejected <| S7.decodeForceTable { forceSzl force with recordCount })
-      "inconsistent public force-table record count"
+    check (rejected <| S7.decodeProcessImagePartitions { partitionSzl records with recordCount })
+      "inconsistent public process-image-partition record count"
   checkTyped 0x0011 26 S7.parseOrderCode
   checkTyped 0x001c 204 S7.parseCpuInfo
   checkTyped 0x0131 14 S7.parseCpInfo

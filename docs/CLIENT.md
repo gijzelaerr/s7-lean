@@ -66,7 +66,7 @@ checked properties behind each part are in the [completeness matrix](COMPLETENES
 - live-stack rejection of malformed SZL and upload fragments, including
   continuation limits and end-upload cleanup
 - memory compression and RAM-to-ROM copy commands
-- force-table reads and input/output process-image bit overrides
+- process-image partition assignments (SZL `0x0025`) and input/output process-image bit overrides
 - a validated raw S7 PDU exchange escape hatch
 - PLC4X (`DB1.DBX0.5:BOOL`, `DB1:10:REAL[5]`, `MW20:WORD`) and nodeS7 (`DB1,R4`, `M10.5`)
   tag-address parsing as python-snap7's tag parser does it, with a machine-checked
@@ -291,7 +291,10 @@ by `fullUpload`; the PLC drives fragment requests as required by classic S7.
 `rawExchange` is available for services without a typed wrapper, but callers
 must provide the reference encoded in the request and decode the returned PDU.
 
-`readForceTable` reads the CPU force table where SZL `0x0025` is supported.
+`readProcessImagePartitions` reads which process image partitions are assigned
+to which OBs (SZL `0x0025`, or `0x0225` for one OB). S7-300/S7-400 CPUs answer
+it; S7-1200/S7-1500 CPUs refuse it. SZL `0x0025` is not a force table, and no
+S7 CPU reports forced bits through an SZL, so the client has no force-table read.
 `forceBit` and `cancelForceBit` only write the input/output process image; they
 do not create or remove persistent CPU force-table entries and the scan cycle
 may overwrite their values.

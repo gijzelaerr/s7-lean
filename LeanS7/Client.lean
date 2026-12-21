@@ -644,8 +644,14 @@ def Client.downloadBlock (client : Client) (blockType : S7.BlockType) (number : 
       client.closeCurrent
       throw error
 
-def Client.readForceTable (client : Client) : IO (Array S7.ForceEntry) := do
-  client.readSzlValue 0x0025 0 fun szl => orThrow <| S7.decodeForceTable szl
+/-- Which process image partitions are assigned to which OBs: SZL 0x0025, or SZL 0x0225 for
+    one OB. S7-300/S7-400 CPUs answer it; S7-1200/S7-1500 CPUs refuse it. -/
+def Client.readProcessImagePartitions (client : Client) (ob : Option UInt16 := none) :
+    IO (Array S7.ProcessImagePartition) := do
+  let (szlId, index) := match ob with
+    | none => ((0x0025 : UInt16), (0 : UInt16))
+    | some ob => (0x0225, ob)
+  client.readSzlValue szlId index fun szl => orThrow <| S7.decodeProcessImagePartitions szl
 
 private def Client.readAreaChunk (client : Client) (range : S7.MemoryRange)
     (deadline : Option Nat) (retries : Nat) :

@@ -998,14 +998,14 @@ def testS7AdvancedVectors : IO Unit := do
     0x32, 3, 0, 0, 0x12, 0x34, 0, 2, 0, 7, 0, 0,
     0x1b, 0, 0, 3, 0, 0xfb, 1, 2, 3]))
     "unexpected download-fragment response encoding"
-  let forceSzl : S7.Szl := {
-    id := 0x0025, index := 0, recordLength := 8, recordCount := 2,
-    data := bytes #[0, 0x81, 0, 12, 3, 1, 0, 0, 0, 0x82, 0, 20, 7, 0, 0, 0]
+  let partitionSzl : S7.Szl := {
+    id := 0x0025, index := 0, recordLength := 4, recordCount := 2,
+    data := bytes #[0, 0x03, 1, 0, 3, 0x0c, 61, 0]
   }
-  check (isOkEq (S7.decodeForceTable forceSzl) #[
-    { areaCode := 0x81, byteOffset := 12, bit := 3, value := true },
-    { areaCode := 0x82, byteOffset := 20, bit := 7, value := false }])
-    "force-table entries were decoded incorrectly"
+  check (isOkEq (S7.decodeProcessImagePartitions partitionSzl) #[
+    { partition := 0, usage := 0x03, ob := 1 },
+    { partition := 3, usage := 0x0c, ob := 61 }])
+    "process-image-partition records were decoded incorrectly"
 
 /-- Tag addresses: what python-snap7's parse_tag returns for the same strings. -/
 def testTagAddress : IO Unit := do

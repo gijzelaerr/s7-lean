@@ -254,13 +254,15 @@ class MultiItemServer(Server):
         if szl_id == 0x0424:
             status = int(self.cpu_state)
             return self._szl_record(4, [struct.pack(">HBB", 0, 0, status)])
+        # Process image partitions: PIP 0 -> OB 1, PIP 1 -> OB 35 (inputs and outputs).
+        partitions = [(0, 0x03, 1), (1, 0x03, 35)]
         if szl_id == 0x0025:
             return self._szl_record(
-                8,
-                [
-                    struct.pack(">HHBBH", 0x81, 12, 3, 1, 0),
-                    struct.pack(">HHBBH", 0x82, 20, 7, 0, 0),
-                ],
+                4, [bytes([p, u, ob, 0]) for p, u, ob in partitions]
+            )
+        if szl_id == 0x0225:
+            return self._szl_record(
+                4, [bytes([p, u, ob, 0]) for p, u, ob in partitions if ob == szl_index]
             )
         return None
 

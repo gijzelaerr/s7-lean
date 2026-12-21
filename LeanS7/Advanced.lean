@@ -186,34 +186,39 @@ def correlateBlockInfo (number : Nat) (info : BlockInfo) : Except DecodeError Bl
     throw (.invalidField 12 s!"block-info number mismatch: expected {number}, got {info.number}")
   return info
 
-structure ForceEntry where
-  areaCode : UInt16
-  byteOffset : UInt16
-  bit : UInt8
-  value : Bool
+/-- One record of SZL W#16#xy25, "assignment of process image partitions to OBs" (Siemens,
+    S7-300/S7-400 system status list): the partition number, how it is assigned (`PPI_use`:
+    bit 0 inputs and bit 1 outputs updated by the system for the OB, bit 2 inputs and bit 3
+    outputs by SYNC_PI/SYNC_PO in a clock-synchronous interrupt OB) and the OB number. The
+    record's fourth byte is reserved and not read. This list is not a force table: no S7 CPU
+    reports forced bits through an SZL. -/
+structure ProcessImagePartition where
+  partition : UInt8
+  usage : UInt8
+  ob : UInt8
   deriving Repr, BEq, Inhabited
 
-def decodeForceTable (szl : Szl) : Except DecodeError (Array ForceEntry) := do
+/-- Decode an SZL 0x0025 (all assigned partitions), 0x0125 (one partition) or 0x0225 (one
+    OB) reply: four-byte records, read as python-snap7's `parse_process_image_partitions_szl`
+    reads them. -/
+def decodeProcessImagePartitions (szl : Szl) : Except DecodeError (Array ProcessImagePartition) := do
   validateSzlData szl
-  if szl.id != 0x0025 then
-    throw (.invalidField 0 s!"expected force-table SZL 0x0025, got {szl.id}")
-  if szl.data.size % 8 != 0 then
-    throw (.invalidField 0 "force-table data is not aligned to eight-byte entries")
+  if szl.id != 0x0025 && szl.id != 0x0125 && szl.id != 0x0225 then
+    throw (.invalidField 0 s!"expected process-image-partition SZL 0x0025, 0x0125 or 0x0225, got {szl.id}")
+  if szl.recordLength != 4 then
+    throw (.invalidField 0 s!"process-image-partition record length is {szl.recordLength}, expected 4")
   let mut cursor : Cursor := { data := szl.data }
   let mut result := #[]
-  for _ in [0:szl.data.size / 8] do
-    let (areaCode, next) ← cursor.readUInt16BE
+  for _ in [0:szl.data.size / 4] do
+    let (partition, next) ← cursor.readUInt8
     cursor := next
-    let (byteOffset, next) ← cursor.readUInt16BE
+    let (usage, next) ← cursor.readUInt8
     cursor := next
-    let (bit, next) ← cursor.readUInt8
+    let (ob, next) ← cursor.readUInt8
     cursor := next
-    if bit > 7 then throw (.invalidField (cursor.offset - 1) "force-table bit index exceeds 7")
-    let (value, next) ← cursor.readUInt8
+    let (_, next) ← cursor.readUInt8
     cursor := next
-    let (_, next) ← cursor.readUInt16BE
-    cursor := next
-    result := result.push { areaCode, byteOffset, bit, value := value != 0 }
+    result := result.push { partition, usage, ob }
   cursor.finish
   return result
 

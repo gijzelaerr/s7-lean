@@ -108,7 +108,7 @@ def explicitTheorems : List Name :=
    `LeanS7.S7.decodeBlockCounts_not_injective,
    `LeanS7.S7.decodeBlockInfo_not_injective,
    `LeanS7.S7.parseCpuState_not_injective,
-   `LeanS7.S7.decodeForceTable_not_injective,
+   `LeanS7.S7.decodeProcessImagePartitions_not_injective,
    `LeanS7.Value.decodeString_not_injective,
    `LeanS7.Value.decodeWString_not_injective,
    `LeanS7.Value.getBit_not_injective,
