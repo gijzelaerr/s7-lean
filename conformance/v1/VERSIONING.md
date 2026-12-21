@@ -120,6 +120,16 @@ PyPI or npm data package is optional and not provided.
   write as `DB1,S+TRING[20]10`). Released as a minor version like 1.5.0: the old text did not
   read back, and the only consumers of this kind are this repository's and python-snap7's own
   checks. No other file changed.
+- **1.7.0 — the server answers a native Snap7 client.** gijzelaerr/python-snap7#1057 makes the
+  emulator send SZL 0x0000 with its partial-list header and list the diagnostic buffer, answer
+  SZL 0x00A0 with one record, upload a DB as a block with a 56-byte footer, and accept a
+  downloaded block larger than its DB when its MC7 code fits, storing that code. The server
+  model follows it. Five `serverjob` cases are added (`serverjob-012` to `serverjob-016`: the
+  SZL list and diagnostic buffer, a full upload, and a block downloaded into a DB that fits its
+  code, one that does not, and plain bytes), and `serverjob-008`, an upload, keeps its id but
+  now expects the larger block length. Released as a minor version like 1.5.0: Snap7 refused
+  the old blocks, and the consumers of this kind (this repository, python-snap7 and the port
+  servers) follow the emulator. No other file changed.
 
 ## Additions
 
