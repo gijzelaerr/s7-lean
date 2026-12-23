@@ -22,6 +22,8 @@ Windows) and resource soak (Linux and macOS) passed; see [the 0.4.0 notes](relea
 Version 0.5.0 was published on 2026-12-09 after its exact-revision CI (Linux, macOS and
 Windows) and resource soak (Linux and macOS) passed; see [the 0.5.0 notes](releases/0.5.0.md) and
 [its readiness record](../reports/release-readiness-0.5.0-2026-12-09.md).
+Version 0.6.0 is prepared; see [the 0.6.0 notes](releases/0.6.0.md) and
+[its readiness record](../reports/release-readiness-0.6.0-2026-12-23.md).
 Full Linux/macOS CI and [official native endpoint cross-tests](../reports/native-interop-2026-09-24.md)
 remain required evidence, not hardware qualification.
 

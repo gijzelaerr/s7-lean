@@ -59,13 +59,12 @@ notes say which case changed and why.
    `CORPUS_VERSION` in `integration/corpus_package.py`.
 3. Run `python integration/corpus_package.py --write`, review the manifest diff and
    commit it.
-4. After the commit is on the default branch, build the archive and attach it with
-   its checksum to a GitHub release:
+4. After the commit is on the default branch, publish a GitHub release tagged
+   `corpus-v1-X.Y.Z` on it. `.github/workflows/corpus-release.yml` builds the archive at
+   that tag and attaches it with its checksum. To build it locally:
 
    ```console
    python integration/corpus_package.py --package dist
-   gh release create corpus-v1-1.0.0 dist/lean-s7-conformance-v1-1.0.0.tar.gz \
-     dist/lean-s7-conformance-v1-1.0.0.tar.gz.sha256 --title "Conformance corpus 1.0.0"
    ```
 
 The packaging script uses only the Python standard library and is not part of the

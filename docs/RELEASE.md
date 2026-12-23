@@ -16,7 +16,9 @@ vectors from four real S7-1200/1500 controllers; see [its notes](releases/0.4.0.
 Version 0.5.0 bounds sends and cancels them by closing the socket
 (gate H2), requires ACK_DATA for error-free job responses, reports USER_DATA refusals
 sent under another function group and addresses counters and timers by number; see
-[its notes](releases/0.5.0.md). None of these is a compatibility certification. See
+[its notes](releases/0.5.0.md). Version 0.6.0 renames the project to s7-lean, adds tag,
+routed-connection and diagnostic-buffer operations and models the rest of python-snap7,
+its server emulator included; see [its notes](releases/0.6.0.md). None of these is a compatibility certification. See
 [the completion matrix](COMPLETENESS.md) for the bounded feature scope and open
 gates. S7comm Plus, optimized symbolic access, a native server, and python-snap7
 API parity are not release requirements for this profile.
