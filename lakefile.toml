@@ -1,5 +1,5 @@
 name = "s7-lean"
-version = "0.5.0"
+version = "0.6.0"
 defaultTargets = ["LeanS7", "s7-lean"]
 
 [[lean_lib]]
