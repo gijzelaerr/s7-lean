@@ -1,0 +1,33 @@
+name: Corpus release
+
+# Publishing a GitHub release tagged corpus-v1-X.Y.Z attaches the corpus archive and its checksum.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    name: Attach the corpus archive
+    if: startsWith(github.event.release.tag_name, 'corpus-v1-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build the archive
+        run: python integration/corpus_package.py --package dist --revision "$(git rev-parse HEAD)"
+      - name: The tag names the corpus version
+        run: test -f "dist/lean-s7-conformance-v1-${TAG#corpus-v1-}.tar.gz"
+      - name: Attach it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*
