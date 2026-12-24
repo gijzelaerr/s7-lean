@@ -16,12 +16,14 @@ block view lists them:
 
 `parseSpecification` is that function on ASCII text: lines split at `\n`; empty lines and
 lines whose first non-blank character is `#` are skipped; the rest must match
-`(\d+(\.\d+)?)\s+(.*?)\s+(\S+)$` after `strip()`, and a later line with the same name replaces
-the earlier one in place, as a Python `dict` does. `rowOffset` is where `Row.get_value` then
+`(\d+(\.\d+)?)\s+(.*?)\s+(TYPE(?=\s*#)|\S+$)` after `strip()`, and a later line with the same name
+replaces the earlier one in place, as a Python `dict` does. `TYPE` is one of the types `Row` handles, in
+upper case: a `#` after one starts a comment, any other `#` is part of the name (python-snap7 since
+gijzelaerr/python-snap7#1070). `rowOffset` is where `Row.get_value` then
 reads: the bit of a BOOL from `byte.bit`, anything else at the integer part of the index.
 
 `parseSpecification_renderSpec` proves that a specification with distinct, well-formed lines
-reads back from its text, and `parseSpecification_specOfLeaves` that the text written for the
+reads back from its text, `splitNameType_comment` that a comment after the type is dropped, and `parseSpecification_specOfLeaves` that the text written for the
 leaves of a `DbLayout` data block reads back with every leaf at its STEP 7 byte and bit.
 -/
 
@@ -46,15 +48,61 @@ def splitIndex (s : List Char) : Option (List Char × List Char) :=
       if b = [] then none else some (a ++ '.' :: b, r.dropWhile isAsciiDigit)
     | r => some (a, r)
 
-/-- `\s+(.*?)\s+(\S+)$` on what follows the index (which starts with a blank): the name,
-    stripped, and the type, the last run of non-blanks. With nothing but blanks before the
-    type the name is empty, if there are two of them. -/
+/-- The types `Row` handles, but for the strings with a length: snap7.util.db's `_TYPES`. -/
+def typeWords : List (List Char) :=
+  ["BOOL", "BYTE", "WORD", "DWORD", "LWORD", "SINT", "USINT", "INT", "UINT", "DINT", "UDINT", "LINT", "ULINT",
+    "REAL", "LREAL", "CHAR", "WCHAR", "S5TIME", "TIME", "LTIME", "DATE", "TIME_OF_DAY", "TOD", "LTOD",
+    "DATE_AND_TIME", "DT", "LDT", "DTL"].map String.toList
+
+/-- `(?=\s*#)` -/
+def startsComment (s : List Char) : Bool := (s.dropWhile isSpace).head? == some '#'
+
+/-- `word\[\d+\](?=\s*#)` -/
+def stringComment (s word : List Char) : Option (List Char) :=
+  if word.isPrefixOf s then
+    match s.drop word.length with
+    | '[' :: r =>
+      match r.dropWhile isAsciiDigit with
+      | ']' :: rest =>
+        if r.takeWhile isAsciiDigit ≠ [] ∧ startsComment rest then
+          some (word ++ '[' :: (r.takeWhile isAsciiDigit ++ [']']))
+        else none
+      | _ => none
+    | _ => none
+  else none
+
+/-- The type at the start of `s`, if a comment follows it. -/
+def commentType (s : List Char) : Option (List Char) :=
+  match typeWords.find? fun w => w.isPrefixOf s && startsComment (s.drop w.length) with
+  | some w => some w
+  | none => ["STRING", "FSTRING", "WSTRING"].findSome? fun w => stringComment s w.toList
+
+/-- `TYPE(?=\s*#)|\S+$` at the start of `s`. -/
+def typeAt (s : List Char) : Option (List Char) :=
+  match commentType s with
+  | some t => some t
+  | none => if s.all (fun c => !isSpace c) then some s else none
+
+/-- `(.*?)\s+(TYPE(?=\s*#)|\S+$)`: the type starts at the first word that `typeAt` accepts, and the
+    name is what comes before it. `seen` holds the characters already passed, last first. -/
+def scan (seen : List Char) : List Char → Option (List Char × List Char)
+  | [] => none
+  | c :: cs =>
+    if !isSpace c && seen.head?.any isSpace then
+      match typeAt (c :: cs) with
+      | some t => some (strip seen.reverse, t)
+      | none => scan (c :: seen) cs
+    else scan (c :: seen) cs
+
+/-- The name, stripped, and the type in what follows the index (which starts with a blank). With
+    nothing but blanks before the type the name is empty, if there are two of them. -/
 def splitNameType (r : List Char) : Option (List Char × List Char) :=
-  let type := (r.reverse.takeWhile (fun c => !isSpace c)).reverse
-  let before := (r.reverse.dropWhile (fun c => !isSpace c)).reverse
-  if type = [] then none
-  else if before.all isSpace then (if 2 ≤ before.length then some ([], type) else none)
-  else some (strip before, type)
+  match scan [] (r.dropWhile isSpace) with
+  | some x => some x
+  | none =>
+    if 2 ≤ (r.takeWhile isSpace).length ∧ r.dropWhile isSpace ≠ [] then
+      (typeAt (r.dropWhile isSpace)).map fun t => ([], t)
+    else none
 
 /-- One line of the specification. -/
 def parseLine (line : List Char) : Option Entry :=
@@ -101,8 +149,14 @@ def renderLine (e : Entry) : List Char := e.index ++ ' ' :: (e.name ++ ' ' :: e.
 /-- One line per entry. -/
 def renderSpec (es : List Entry) : List Char := ['\n'].intercalate (es.map renderLine)
 
+/-- No word of `name` but the first reads as a type with a comment after it, on a line where `tail`
+    follows the name: `Valve TIME #1` is such a name, `Valve Time #1` is not. -/
+def NameClear (name tail : List Char) : Prop :=
+  ∀ a c b, name = a ++ c :: b → isSpace c = true → commentType (b ++ ' ' :: tail) = none
+
 /-- What a line needs to read back as itself: an index of digits, optionally `.` and digits; a
-    name without line breaks or blanks at its ends (it may be empty); a type without blanks. -/
+    name without line breaks or blanks at its ends (it may be empty); a type without blanks; and no
+    type before a `#`, which would start a comment. -/
 structure LineForm (e : Entry) : Prop where
   intPart : e.index.takeWhile isAsciiDigit ≠ []
   index : e.index = e.index.takeWhile isAsciiDigit ∨
@@ -112,6 +166,8 @@ structure LineForm (e : Entry) : Prop where
   nameLast : ∀ c, e.name.getLast? = some c → isSpace c = false
   type : e.type ≠ []
   typeChars : ∀ c ∈ e.type, isSpace c = false
+  nameClear : NameClear e.name e.type
+  typeClear : commentType e.type = none
 
 /-! ## Lemmas -/
 
@@ -209,28 +265,143 @@ theorem strip_padded (name : List Char) (hne : name ≠ [])
     exact dropWhile_of_head _ _ (by intro c hc; rw [List.head?_reverse] at hc; exact hl c hc)
   simp [strip, h1, h3]
 
+theorem scan_solid : ∀ (s seen : List Char), (∀ c ∈ s, isSpace c = false) → seen.head?.any isSpace = false →
+    scan seen s = none
+  | [], _, _, _ => rfl
+  | c :: cs, seen, h, hs => by
+    have hc := h c (by simp)
+    simp only [scan, hs, Bool.and_false, Bool.false_eq_true, ite_false]
+    exact scan_solid cs (c :: seen) (fun x hx => h x (by simp [hx])) (by simp [hc])
+
+theorem typeAt_blank (a b : List Char) (h : commentType (a ++ ' ' :: b) = none) : typeAt (a ++ ' ' :: b) = none := by
+  have hs : isSpace ' ' = true := by decide
+  simp [typeAt, h, hs]
+
+/-- The scan passes over the name. -/
+theorem scan_name (tail : List Char) : ∀ (n seen : List Char), NameClear (seen.reverse ++ n) tail →
+    scan seen (n ++ ' ' :: tail) = scan (' ' :: (n.reverse ++ seen)) tail
+  | [], seen, _ => by
+    have hs : isSpace ' ' = true := by decide
+    simp [scan, hs]
+  | c :: cs, seen, h => by
+    have ih := scan_name tail cs (c :: seen) (by simpa using h)
+    have hstep : scan seen (c :: (cs ++ ' ' :: tail)) = scan (c :: seen) (cs ++ ' ' :: tail) := by
+      by_cases hc : (!isSpace c && seen.head?.any isSpace) = true
+      · cases hseen : seen with
+        | nil => rw [hseen] at hc; simp at hc
+        | cons x xs =>
+          rw [hseen] at hc h
+          simp only [List.head?_cons, Option.any_some, Bool.and_eq_true] at hc
+          have := h xs.reverse x (c :: cs) (by simp) hc.2
+          have ht := typeAt_blank (c :: cs) tail this
+          simp only [List.cons_append] at ht
+          simp only [scan, ht]
+          simp
+      · simp only [scan, hc]
+        simp
+    simp only [List.cons_append]
+    rw [hstep, ih]
+    simp
+
+/-- The name and the type, when `typeAt` finds the type after the name. -/
+theorem splitNameType_found (name tail t : List Char) (hne : name ≠ [])
+    (hh : ∀ c, name.head? = some c → isSpace c = false) (hl : ∀ c, name.getLast? = some c → isSpace c = false)
+    (hclear : NameClear name tail) (ht : ∃ c, tail.head? = some c ∧ isSpace c = false) (hat : typeAt tail = some t) :
+    splitNameType (' ' :: (name ++ ' ' :: tail)) = some (name, t) := by
+  have hdrop : (' ' :: (name ++ ' ' :: tail)).dropWhile isSpace = name ++ ' ' :: tail := by
+    rw [List.dropWhile_cons_of_pos (by decide)]
+    exact dropWhile_of_head _ _ (by
+      intro c hc
+      cases name with
+      | nil => exact absurd rfl hne
+      | cons x xs => simp at hc; subst hc; exact hh _ rfl)
+  have hstrip : strip (name ++ [' ']) = name := by
+    have h := strip_padded name hne hh hl
+    unfold strip at h ⊢
+    rwa [List.dropWhile_cons_of_pos (by decide)] at h
+  have hscan : scan [] (name ++ ' ' :: tail) = some (name, t) := by
+    rw [scan_name tail name [] (by simpa using hclear)]
+    obtain ⟨c, hc, hsp⟩ := ht
+    cases tail with
+    | nil => simp at hc
+    | cons x xs =>
+      simp at hc; subst hc
+      have hs : isSpace ' ' = true := by decide
+      simp [scan, hsp, hs, hat, hstrip]
+  simp only [splitNameType, hdrop, hscan]
+
 theorem splitNameType_render (e : Entry) (hf : LineForm e) :
     splitNameType (' ' :: (e.name ++ ' ' :: e.type)) = some (e.name, e.type) := by
-  have htype : ∀ c ∈ e.type.reverse, (!isSpace c) = true := by
-    intro c hc; simp [hf.typeChars c (List.mem_reverse.mp hc)]
-  have hrev : (' ' :: (e.name ++ ' ' :: e.type)).reverse = e.type.reverse ++ ' ' :: (e.name.reverse ++ [' ']) := by
-    simp
-  obtain ⟨h1, h2⟩ := takeDrop (fun c => !isSpace c) e.type.reverse (' ' :: (e.name.reverse ++ [' '])) htype
-    (by intro c hc; simp at hc; subst hc; decide)
-  unfold splitNameType
-  simp only [hrev, h1, h2, List.reverse_cons, List.reverse_append]
-  simp only [List.reverse_nil, List.nil_append, List.reverse_reverse, List.singleton_append, hf.type, ite_false]
+  have hall : e.type.all (fun c => !isSpace c) = true :=
+    List.all_eq_true.mpr fun c hc => by simp [hf.typeChars c hc]
+  have hat : typeAt e.type = some e.type := by simp only [typeAt, hf.typeClear, hall, ite_true]
+  have hhead : ∃ c, e.type.head? = some c ∧ isSpace c = false := by
+    cases h : e.type with
+    | nil => exact absurd h hf.type
+    | cons x xs => exact ⟨x, rfl, hf.typeChars x (by simp [h])⟩
   by_cases hn : e.name = []
-  · simp [hn]; decide
-  · have hnot : ((' ' :: (e.name ++ [' '])).all isSpace) = false := by
-      cases h : e.name with
-      | nil => exact absurd h hn
-      | cons x xs =>
-        have := hf.nameHead x (by simp [h])
-        simp [this]
-    have hs := strip_padded e.name hn hf.nameHead hf.nameLast
-    simp only [List.cons_append] at hnot hs ⊢
-    simp [hnot, hs]
+  · have h0 : ∀ c, e.type.head? = some c → isSpace c = false := by
+      intro c hc; obtain ⟨d, hd, hs⟩ := hhead; rw [hd] at hc; cases hc; exact hs
+    obtain ⟨h1, h2⟩ := takeDrop isSpace [' ', ' '] e.type (by simp; decide) h0
+    simp only [List.cons_append, List.nil_append] at h1 h2
+    simp only [hn, List.nil_append, splitNameType, h1, h2, scan_solid e.type [] hf.typeChars rfl, hat]
+    simp [hf.type]
+  · exact splitNameType_found _ _ _ hn hf.nameHead hf.nameLast hf.nameClear hhead hat
+
+/-- A `#` comment after a type that `Row` handles is dropped. -/
+theorem splitNameType_comment (name type rest : List Char) (hne : name ≠ [])
+    (hh : ∀ c, name.head? = some c → isSpace c = false) (hl : ∀ c, name.getLast? = some c → isSpace c = false)
+    (hclear : NameClear name (type ++ rest)) (hw : type ∈ typeWords) (hc : commentType (type ++ rest) = some type) :
+    splitNameType (' ' :: (name ++ ' ' :: (type ++ rest))) = some (name, type) := by
+  refine splitNameType_found _ _ _ hne hh hl hclear ?_ (by simp only [typeAt, hc])
+  have : ∀ w ∈ typeWords, ∃ c, w.head? = some c ∧ isSpace c = false := by decide
+  obtain ⟨c, h1, h2⟩ := this type hw
+  refine ⟨c, ?_, h2⟩
+  cases type with
+  | nil => simp at h1
+  | cons x xs => simpa using h1
+
+/-! ### Text without a `#` holds no comment -/
+
+theorem startsComment_mem (s : List Char) (h : startsComment s = true) : '#' ∈ s := by
+  simp only [startsComment, beq_iff_eq] at h
+  exact (List.dropWhile_sublist _).mem (List.mem_of_mem_head? h)
+
+theorem stringComment_none (s w : List Char) (h : '#' ∉ s) : stringComment s w = none := by
+  unfold stringComment
+  split
+  · split
+    · rename_i r hr
+      split
+      · rename_i rest hrest
+        have hnot : startsComment rest = false := by
+          cases hs : startsComment rest
+          · rfl
+          · exfalso
+            apply h
+            have h1 := startsComment_mem rest hs
+            have h2 : '#' ∈ r := (List.dropWhile_sublist isAsciiDigit).mem (by rw [hrest]; simp [h1])
+            exact List.mem_of_mem_drop (by rw [hr]; simp [h2])
+        simp [hnot]
+      · rfl
+    · rfl
+  · rfl
+
+theorem commentType_none (s : List Char) (h : '#' ∉ s) : commentType s = none := by
+  have h1 : (typeWords.find? fun w => w.isPrefixOf s && startsComment (s.drop w.length)) = none := by
+    rw [List.find?_eq_none]
+    intro w _ hw
+    simp only [Bool.and_eq_true] at hw
+    exact h (List.mem_of_mem_drop (startsComment_mem _ hw.2))
+  simp only [commentType, h1, List.findSome?_cons, stringComment_none s _ h, List.findSome?_nil]
+
+/-- A name and a type without a `#` are clear. -/
+theorem nameClear_of_no_hash (name tail : List Char) (hn : '#' ∉ name) (ht : '#' ∉ tail) : NameClear name tail := by
+  intro a c b h _
+  apply commentType_none
+  subst h
+  simp only [List.mem_append, List.mem_cons, not_or] at hn ⊢
+  exact ⟨hn.2.2, by decide, ht⟩
 
 theorem renderLine_head (e : Entry) (hf : LineForm e) :
     ∃ c, (renderLine e).head? = some c ∧ isAsciiDigit c = true := by
@@ -402,12 +573,21 @@ theorem elemName_spec (e : DbLayout.Elem) : elemName e ≠ [] ∧ (∀ c ∈ ele
     exact ⟨this.1, this.2.1, this.2.2.1, by simpa [elemName] using this.2.2.2⟩
   all_goals (refine ⟨by simp [elemName], ?_, ?_, ?_⟩ <;> decide)
 
-theorem lineForm_leaf (l : DbLayout.Leaf) (hp : PathForm l.path) : LineForm (entryOfLeaf l) := by
+theorem elemName_no_hash (e : DbLayout.Elem) : '#' ∉ elemName e := by
+  have hd : ∀ n, '#' ∉ digits n := fun n h => by
+    have := digits_digit n _ h; revert this; decide
+  cases e
+  case string n => simp [elemName, stringType, hd n]
+  case wstring n => simp [elemName, wstringType, hd n]
+  all_goals decide
+
+theorem lineForm_leaf (l : DbLayout.Leaf) (hp : PathForm l.path)
+    (hc : NameClear l.path.toList (elemName l.elem)) : LineForm (entryOfLeaf l) := by
   have ⟨htne, hts, _, _⟩ := elemName_spec l.elem
   have hdig := digits_digit l.byte
   obtain ⟨h1, _⟩ := takeDrop isAsciiDigit (digits l.byte) ('.' :: digits (l.bit.getD 0)) hdig
     (by intro c hc; simp at hc; subst hc; decide)
-  refine ⟨?_, ?_, hp.1, hp.2.1, hp.2.2, htne, hts⟩
+  refine ⟨?_, ?_, hp.1, hp.2.1, hp.2.2, htne, hts, hc, commentType_none _ (elemName_no_hash _)⟩
   · simp [entryOfLeaf, h1, digits_ne_nil]
   · right
     exact ⟨digits (l.bit.getD 0), digits_ne_nil _, List.all_eq_true.mpr (digits_digit _), by simp [entryOfLeaf, h1]⟩
@@ -437,8 +617,9 @@ theorem rowOffset_leaf (l : DbLayout.Leaf) (hv : l.Valid) : rowOffset (entryOfLe
     simp [h1, digitsValue_digits]
 
 /-- The specification written for a data block's leaves reads back, and python-snap7's `Row`
-    reads each leaf at its STEP 7 byte and bit. -/
+    reads each leaf at its STEP 7 byte and bit. A path without a `#` is clear (`nameClear_of_no_hash`). -/
 theorem parseSpecification_specOfLeaves (ls : List DbLayout.Leaf) (hp : ∀ l ∈ ls, PathForm l.path)
+    (hc : ∀ l ∈ ls, NameClear l.path.toList (elemName l.elem))
     (hv : ∀ l ∈ ls, l.Valid) (hnd : (ls.map DbLayout.Leaf.path).Nodup) :
     (parseSpecification (renderSpec (specOfLeaves ls))).map rowOffset = ls.map fun l => some (l.byte, l.bit) := by
   have hnames : ((specOfLeaves ls).map Entry.name).Nodup := by
@@ -450,7 +631,7 @@ theorem parseSpecification_specOfLeaves (ls : List DbLayout.Leaf) (hp : ∀ l �
     intro e he
     simp only [specOfLeaves, List.mem_map] at he
     obtain ⟨l, hl, rfl⟩ := he
-    exact lineForm_leaf l (hp l hl)) hnames]
+    exact lineForm_leaf l (hp l hl) (hc l hl)) hnames]
   simp only [specOfLeaves, List.map_map]
   exact List.map_congr_left fun l hl => rowOffset_leaf l (hv l hl)
 

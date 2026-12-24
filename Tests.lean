@@ -1056,6 +1056,13 @@ def testTagAddress : IO Unit := do
   check (spec.map DbSpec.rowOffset == [some (0, some 0), some (2, none), some (4, none), some (6, none)])
     "DB specification offsets"
   check (DbSpec.rowOffset ⟨"b".toList, "3".toList, "bool".toList⟩ == none) "a BOOL needs byte.bit"
+  let commented := DbSpec.parseSpecification
+    ("0.0 Occupied BOOL # used by route\n2 tag STRING[4]#INT\n8 Valve Time #1 INT\n10 Pump #2 INT  # TIME # x\n" ++
+      "12 Valve TIME #3 INT\n14 a Int # b\n16 c STRING # d").toList
+  check (commented.map (fun e => (String.ofList e.name, String.ofList e.index, String.ofList e.type)) ==
+      [("Occupied", "0.0", "BOOL"), ("tag", "2", "STRING[4]"), ("Valve Time #1", "8", "INT"), ("Pump #2", "10", "INT"),
+        ("Valve", "12", "TIME"), ("a Int #", "14", "b"), ("c STRING #", "16", "d")])
+    "a # after a type in upper case starts a comment"
 
 /-- LOGO! VM addresses: what python-snap7's parse_address and Logo.read() return. -/
 def testLogo : IO Unit := do
