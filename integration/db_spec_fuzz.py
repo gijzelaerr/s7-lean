@@ -54,7 +54,11 @@ NAME_PARTS = [
     "temp %",
     "v-1",
     "",
+    "#1",
+    "Time",
+    "TIME",
 ]
+COMMENTS = ["#", "# used by route", "#INT", "# TIME # x", "## a", "# a  "]
 
 
 def blank(rng: random.Random) -> str:
@@ -90,6 +94,8 @@ def line(rng: random.Random) -> str:
     )
     parts = [index(rng), name, rng.choice(TYPES)]
     text = parts[0] + blank(rng) + parts[1] + blank(rng) + parts[2]
+    if rng.random() < 0.3:
+        text += rng.choice(["", blank(rng)]) + rng.choice(COMMENTS)
     if rng.random() < 0.1:
         text = blank(rng) + text + blank(rng)
     return text
