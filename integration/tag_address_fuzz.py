@@ -86,6 +86,9 @@ SEEDS = [
     "  db1.dbx0.1:bool  ",
 ]
 
+# Not in SEEDS, which the conformance corpus is generated from.
+BOOL_ARRAY_SEEDS = ["DB1.DBX9.4:BOOL[6]", "M9.4:BOOL[6]", "I0.0:BOOL[16]"]
+
 ALPHABET = list("0123456789ABDEIMQRSWXabdx:,.[]% -+_\t") + ["١", " ", "ß"]
 
 
@@ -164,7 +167,7 @@ def main() -> int:
     rng = random.Random(args.seed)
 
     inputs: list[tuple[str, bool]] = []
-    for seed in SEEDS:
+    for seed in SEEDS + BOOL_ARRAY_SEEDS:
         for strict in (True, False):
             inputs.append((seed, strict))
             for _ in range(args.per_seed):
