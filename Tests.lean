@@ -1028,9 +1028,10 @@ def testTagAddress : IO Unit := do
     check (parse bad false == none) s!"{bad} is refused"
   -- rendering reads back
   for t in [tag .db 1 0 5 "BOOL", tag .db 7 12 0 "LREAL" 3, tag .db 2 4 0 "WSTRING[30]",
-      tag .input 0 3 0 "INT", tag .output 0 2 7 "BOOL"] do
+      tag .input 0 3 0 "INT", tag .output 0 2 7 "BOOL", tag .db 1 9 4 "BOOL" 6, tag .marker 0 9 4 "BOOL" 6] do
     check ((TagAddress.parsePlc4x (TagAddress.renderPlc4x t)).toOption == some t) s!"{String.ofList (TagAddress.renderPlc4x t)}"
   check (String.ofList (TagAddress.renderPlc4x (tag .db 1 10 0 "REAL" 5)) == "DB1:10:REAL[5]") "PLC4X text"
+  check (String.ofList (TagAddress.renderPlc4x (tag .db 1 9 4 "BOOL" 6)) == "DB1.DBX9.4:BOOL[6]") "BOOL array text"
   -- nodeS7 text as python-snap7's _render_nodes7 writes it
   let node (t : TagAddress.Tag) := String.ofList (TagAddress.renderNodeS7 t)
   for (t, text) in [(tag .db 1 0 3 "BOOL", "DB1,X0.3"), (tag .db 1 4 0 "INT", "DB1,I4"),

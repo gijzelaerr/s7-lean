@@ -354,11 +354,11 @@ def renderPlc4x (t : Tag) : List Char :=
   match t.area with
   | .db =>
     if t.datatype = boolType then
-      ['D', 'B'] ++ digits t.db ++ ['.', 'D', 'B', 'X'] ++ digits t.offset ++ '.' :: digits t.bit ++ ':' :: boolType
+      ['D', 'B'] ++ digits t.db ++ ['.', 'D', 'B', 'X'] ++ digits t.offset ++ '.' :: digits t.bit ++ ':' :: typePart
     else ['D', 'B'] ++ digits t.db ++ ':' :: digits t.offset ++ ':' :: typePart
   | area =>
     if t.datatype = boolType then
-      areaPrefix area ++ digits t.offset ++ '.' :: digits t.bit ++ ':' :: boolType
+      areaPrefix area ++ digits t.offset ++ '.' :: digits t.bit ++ ':' :: typePart
     else areaPrefix area ++ digits t.offset ++ ':' :: typePart
 
 /-! ## Round trip -/
@@ -459,14 +459,14 @@ inductive DatatypeForm : List Char → Prop
   | name (n : List Char) : n ≠ [] → (∀ c ∈ n, nameChar c = true) → DatatypeForm n
   | text (kind : List Char) (length : Nat) : kind ∈ textKinds → DatatypeForm (kind ++ '[' :: (digits length ++ [']']))
 
-/-- What a tag needs for its PLC4X text to read back as itself: a BOOL has one bit 0 to 7,
+/-- What a tag needs for its PLC4X text to read back as itself: a BOOL starts at bit 0 to 7,
     other types none; an array has at least one element and is not of a string type; only
     a data block has a DB number. -/
 structure WellFormed (t : Tag) : Prop where
   datatype : DatatypeForm t.datatype
   count : 1 ≤ t.count
   array : 1 < t.count → t.datatype ∉ textKinds ∧ (textType t.datatype).isNone
-  bool : t.datatype = boolType → t.bit ≤ 7 ∧ t.count = 1
+  bool : t.datatype = boolType → t.bit ≤ 7
   notBool : t.datatype ≠ boolType → t.bit = 0
   db : t.area ≠ .db → t.db = 0
 
@@ -634,19 +634,10 @@ theorem sep_not_mem_digits (n : Nat) : ':' ∉ digits n ∧ '.' ∉ digits n ∧
   ⟨not_mem_digits n _ (by decide), not_mem_digits n _ (by decide), not_mem_digits n _ (by decide),
     not_mem_digits n _ (by decide)⟩
 
-theorem parseType_bool : parseType boolType = .ok (boolType, 1) := rfl
-theorem splitOn_bool : splitOn ':' boolType = [boolType] := rfl
+theorem boolType_form : DatatypeForm boolType := .name _ (by decide) (by decide)
 
-theorem parsePlc4xUpper_db_bool (db offset bit : Nat) (hbit : bit ≤ 7) :
-    parsePlc4xUpper (['D', 'B'] ++ digits db ++ ['.', 'D', 'B', 'X'] ++ digits offset ++ '.' :: digits bit ++ ':' :: boolType)
-      = .ok { area := .db, db, offset, bit, datatype := boolType, count := 1 } := by
-  have hdb := sep_not_mem_digits db
-  have hoff := sep_not_mem_digits offset
-  have hb := sep_not_mem_digits bit
-  simp [parsePlc4xUpper, splitOn_append_of_not_mem, splitFirst_append_of_not_mem, hdb, hoff, hb, splitOn,
-    splitFirst, parseType_bool, splitOn_bool]
-  simp [bind, Except.bind, parseNumber_digits, parseDbAddress, parseOffset, splitOn_append_of_not_mem, hoff, hb,
-    splitOn_of_not_mem, checkBit, checked, hbit, pure, Except.pure, splitOn, parseNumber_digits]
+theorem parseType_bool (n : Nat) (hn : 1 ≤ n) : parseType (typePartOf boolType n) = .ok (boolType, n) :=
+  parseType_typePartOf _ n boolType_form hn fun _ => by decide
 
 theorem typePartOf_no_sep (d : List Char) (n : Nat) (hd : DatatypeForm d) :
     ':' ∉ typePartOf d n ∧ '.' ∉ typePartOf d n := by
@@ -679,6 +670,18 @@ theorem typePartOf_no_sep (d : List Char) (n : Nat) (hd : DatatypeForm d) :
   constructor
   · intro h; rcases key ':' h with h | h | h <;> revert h <;> decide
   · intro h; rcases key '.' h with h | h | h <;> revert h <;> decide
+
+theorem parsePlc4xUpper_db_bool (db offset bit n : Nat) (hbit : bit ≤ 7) (hn : 1 ≤ n) :
+    parsePlc4xUpper (['D', 'B'] ++ digits db ++ ['.', 'D', 'B', 'X'] ++ digits offset ++ '.' :: digits bit ++ ':' :: typePartOf boolType n)
+      = .ok { area := .db, db, offset, bit, datatype := boolType, count := n } := by
+  have hdb := sep_not_mem_digits db
+  have hoff := sep_not_mem_digits offset
+  have hb := sep_not_mem_digits bit
+  have ht := typePartOf_no_sep boolType n boolType_form
+  simp [parsePlc4xUpper, splitOn_append_of_not_mem, splitFirst_append_of_not_mem, hdb, hoff, hb, splitOn,
+    splitOn_of_not_mem, splitFirst, parseType_bool n hn, ht]
+  simp [bind, Except.bind, parseNumber_digits, parseDbAddress, parseOffset, splitOn_append_of_not_mem, hoff, hb,
+    splitOn_of_not_mem, checkBit, checked, hbit, pure, Except.pure, splitOn, parseNumber_digits]
 
 theorem parseSimpleAddress_of_digits (n : Nat) (rest : List Char) :
     parseSimpleAddress (digits n ++ rest) = parseOffset (digits n ++ rest) := by
@@ -715,18 +718,20 @@ theorem parsePlc4xUpper_db (db offset : Nat) (d : List Char) (n : Nat) (hd : Dat
   simp [parsePlc4xUpper, splitOn_append_of_not_mem, splitOn_of_not_mem, hdb, hoff, ht, splitOn,
     parseNumber_digits, parseOffset_digits, hpt, bind, Except.bind, checkBit, checked, hnb, pure, Except.pure]
 
-theorem parsePlc4xUpper_area_bool (area : Area) (harea : area ≠ .db) (offset bit : Nat) (hbit : bit ≤ 7) :
-    parsePlc4xUpper (areaPrefix area ++ digits offset ++ '.' :: digits bit ++ ':' :: boolType)
-      = .ok { area, db := 0, offset, bit, datatype := boolType, count := 1 } := by
+theorem parsePlc4xUpper_area_bool (area : Area) (harea : area ≠ .db) (offset bit n : Nat) (hbit : bit ≤ 7)
+    (hn : 1 ≤ n) :
+    parsePlc4xUpper (areaPrefix area ++ digits offset ++ '.' :: digits bit ++ ':' :: typePartOf boolType n)
+      = .ok { area, db := 0, offset, bit, datatype := boolType, count := n } := by
   have hoff := sep_not_mem_digits offset
   have hb := sep_not_mem_digits bit
+  have ht := typePartOf_no_sep boolType n boolType_form
   have hso := parseSimpleAddress_of_digits offset ('.' :: digits bit)
   have hpo := parseOffset_digits_bit offset bit
   cases area with
   | db => exact absurd rfl harea
   | marker | input | output =>
     simp [parsePlc4xUpper, areaPrefix, splitOn_append_of_not_mem, splitOn_of_not_mem, hoff, hb, splitOn,
-      splitOn_bool, parseType_bool, simpleArea, hso, hpo, bind, Except.bind, checkBit, checked, hbit, pure,
+      ht, parseType_bool n hn, simpleArea, hso, hpo, bind, Except.bind, checkBit, checked, hbit, pure,
       Except.pure]
 
 theorem parsePlc4xUpper_area (area : Area) (harea : area ≠ .db) (offset : Nat) (d : List Char) (n : Nat)
@@ -764,7 +769,7 @@ theorem renderPlc4x_chars (t : Tag) (hw : WellFormed t) : ∀ c ∈ renderPlc4x 
     (repeat' constructor) <;> first | exact hdig _ | exact htp
 
 theorem renderPlc4x_area (t : Tag) (h : t.area ≠ .db) : renderPlc4x t =
-    if t.datatype = boolType then areaPrefix t.area ++ digits t.offset ++ '.' :: digits t.bit ++ ':' :: boolType
+    if t.datatype = boolType then areaPrefix t.area ++ digits t.offset ++ '.' :: digits t.bit ++ ':' :: typePart t
     else areaPrefix t.area ++ digits t.offset ++ ':' :: typePart t := by
   obtain ⟨area, _, _, _, _, _⟩ := t
   cases area <;> simp_all [renderPlc4x]
@@ -778,9 +783,9 @@ theorem parsePlc4x_renderPlc4x (t : Tag) (hw : WellFormed t) : parsePlc4x (rende
     simp only at harea hd hn harr hbool hnot hdb
     subst harea
     by_cases hb : datatype = boolType
-    · obtain ⟨hbit, hc⟩ := hbool hb
-      subst hb hc
-      simpa [renderPlc4x] using parsePlc4xUpper_db_bool db offset bit hbit
+    · have hbit := hbool hb
+      subst hb
+      simpa [renderPlc4x, typePart] using parsePlc4xUpper_db_bool db offset bit count hbit hn
     · have hbit := hnot hb
       subst hbit
       simpa [renderPlc4x, typePart, hb] using parsePlc4xUpper_db db offset datatype count hd hn harr hb
@@ -790,9 +795,9 @@ theorem parsePlc4x_renderPlc4x (t : Tag) (hw : WellFormed t) : parsePlc4x (rende
     have h0 := hdb harea
     subst h0
     by_cases hb : datatype = boolType
-    · obtain ⟨hbit, hc⟩ := hbool hb
-      subst hb hc
-      simpa using parsePlc4xUpper_area_bool area harea offset bit hbit
+    · have hbit := hbool hb
+      subst hb
+      simpa [typePart] using parsePlc4xUpper_area_bool area harea offset bit count hbit hn
     · have hbit := hnot hb
       subst hbit
       simpa [typePart, hb] using parsePlc4xUpper_area area harea offset datatype count hd hn harr hb
