@@ -4,7 +4,7 @@ import Std.Async.Timer
 import LeanS7.ClientError
 import LeanS7.TPKT
 import LeanS7.COTP
-import LeanS7.Routing
+import LeanS7.ConnectSetup
 
 namespace LeanS7.Transport
 
@@ -17,11 +17,7 @@ inductive Endpoint where
   | ipv6 (address : IPv6Addr)
   | hostname (name : String)
 
-structure Connection where
-  socket : Socket
-  localReference : UInt16
-  remoteReference : UInt16
-  tpduSizeExponent : UInt8
+abbrev Connection := ConnectSetup.Connected Socket
 
 private inductive TimeoutResult (α : Type) where
   | completed (result : Except IO.Error α)
@@ -210,11 +206,6 @@ def receiveFrame (socket : Socket) (timeoutMs : Option Nat := none) : IO ByteArr
 def sendData (socket : Socket) (payload : ByteArray) (timeoutMs : Option Nat := none) : IO Unit :=
   sendFrame socket (COTP.encodeData { payload }) timeoutMs
 
-/-- Connection-handshake send with the same absolute budget as its reply. -/
-def sendDataUntil (socket : Socket) (payload : ByteArray) (deadline : Option Nat) : IO Unit := do
-  let frame ← orThrow <| TPKT.encode { payload := COTP.encodeData { payload } }
-  sendBytesUntil socket frame deadline "S7 setup send"
-
 private partial def receiveDataSegments (socket : Socket) (deadline : Option Nat)
     (maximum maxSegments : Nat) (state : COTP.Reassembly) : IO ByteArray := do
   if state.segments ≥ maxSegments then
@@ -266,48 +257,20 @@ def resolveUntil (endpoint : Endpoint) (port : UInt16) (deadline : Option Nat) :
 def resolve (endpoint : Endpoint) (port : UInt16) (timeoutMs : Option Nat := none) : IO (Array SocketAddress) := do
   resolveUntil endpoint port (← receiveDeadline timeoutMs)
 
-/-- The connection request bytes: the plain one, or the routed one naming `route`. -/
-def connectionRequestBytes (request : COTP.ConnectionRequest) (route : Option Routing.Target) : ByteArray :=
-  match route with
-  | none => COTP.encodeConnectionRequest request
-  | some target => ByteArray.mk (Routing.encodeRoutedConnectionRequest request.sourceReference.toNat
-      request.callingTsap.toNat target request.tpduSizeExponent).toArray
-
-private def connectAddress (address : SocketAddress) (request : COTP.ConnectionRequest)
-    (deadline : Option Nat) (route : Option Routing.Target) : IO Connection := do
-  discard <| remainingReceiveTime deadline
-  let socket ← TCP.Socket.Client.mk
-  try
+/-- `ConnectSetup` on TCP sockets, with `setupTimeoutMs` for the S7 setup alone. -/
+def dial (setupTimeoutMs : Option Nat := none) : ConnectSetup.Dial IO SocketAddress Socket where
+  checkDeadline deadline := discard <| remainingReceiveTime deadline
+  create := TCP.Socket.Client.mk
+  connect socket address deadline := do
     awaitUntil deadline "TCP connection" (socket.connect address)
     socket.noDelay
-    let connectionRequest := connectionRequestBytes request route
-    let frame ← orThrow <| TPKT.encode { payload := connectionRequest }
-    sendBytesUntil socket frame deadline "COTP connection request"
-    let confirmation ← orThrow <| COTP.decodeConnectionConfirm (← receiveFrameUntil socket deadline)
-    let tpduSizeExponent ← orThrow <|
-      COTP.negotiatedTpduSizeExponent request confirmation
-    discard <| remainingReceiveTime deadline
-    return {
-      socket
-      localReference := request.sourceReference
-      remoteReference := confirmation.sourceReference
-      tpduSizeExponent
-    }
-  catch error =>
-    -- Close rather than shut down: a graceful shutdown waits for pending
-    -- writes, and closing also cancels a TCP connect still in progress.
-    close socket
-    throw error
-
-private def connectAddresses (addresses : List SocketAddress) (request : COTP.ConnectionRequest)
-    (deadline : Option Nat) (route : Option Routing.Target) : IO Connection := do
-  match addresses with
-  | [] => throw <| IO.Error.noSuchThing none 0 "could not connect to any resolved address"
-  | address :: rest =>
-      try connectAddress address request deadline route
-      catch error =>
-        if rest.isEmpty || !isRetryableClientError error then throw error
-        connectAddresses rest request deadline route
+  send socket data deadline label := sendBytesUntil socket data deadline label
+  receiveFrame socket deadline := receiveFrameUntil socket deadline
+  receiveData socket deadline := receiveDataUntil socket deadline
+  setupDeadline deadline := return earlierReceiveDeadline deadline (← receiveDeadline setupTimeoutMs)
+  -- Close rather than shut down: a graceful shutdown waits for pending
+  -- writes, and closing also cancels a TCP connect still in progress.
+  close := close
 
 /-- Deterministic candidate entry point for explicit address selection. All
     distinct candidates share one deadline. Transport failures permit fallback;
@@ -315,7 +278,7 @@ private def connectAddresses (addresses : List SocketAddress) (request : COTP.Co
 def connectResolvedUntil (addresses : Array SocketAddress) (request : COTP.ConnectionRequest)
     (deadline : Option Nat) (route : Option Routing.Target := none) : IO Connection := do
   discard <| remainingReceiveTime deadline
-  connectAddresses (uniqueAddresses addresses).toList request deadline route
+  ConnectSetup.connectAddresses dial request route deadline (uniqueAddresses addresses).toList
 
 def connectResolved (addresses : Array SocketAddress) (request : COTP.ConnectionRequest)
     (timeoutMs : Option Nat := none) : IO Connection := do

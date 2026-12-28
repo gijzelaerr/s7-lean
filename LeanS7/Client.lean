@@ -6,6 +6,7 @@ import LeanS7.Chunking
 import LeanS7.MultiValidation
 import LeanS7.IOPlan
 import LeanS7.Exchange
+import LeanS7.AreaTransfer
 import LeanS7.Download
 import LeanS7.Upload
 import LeanS7.UserDataAssembly
@@ -85,6 +86,8 @@ private def remoteTsap (rack slot : Nat) : IO UInt16 := do
     throw <| ClientError.invalidInput s!"slot must be between 0 and 31, got {slot}"
   return UInt16.ofNat (0x0100 + rack * 32 + slot)
 
+/-- `ConnectSetup.establish` on the PLC's addresses; `ConnectSetupAssurance` proves what it
+    sends, when it succeeds and that a failure leaves no socket open. -/
 private def connectSession (config : ClientConfig) : IO (Transport.Connection × S7.SetupCommunication) := do
   let connectDeadline ← Transport.receiveDeadline config.connectTimeoutMs
   let calledTsap ← match config.remoteTsap with
@@ -94,30 +97,15 @@ private def connectSession (config : ClientConfig) : IO (Transport.Connection ×
     if !target.valid then
       throw <| ClientError.invalidInput
         "routing target needs 16-bit subnet ID parts and TSAP and an address of 1 to 16 bytes"
-  let connection ← Transport.connectUntil config.endpoint config.port {
+  let addresses ← Transport.resolveUntil config.endpoint config.port connectDeadline
+  ConnectSetup.establish (Transport.dial config.operationTimeoutMs) {
     destinationReference := config.destinationReference
     sourceReference := config.sourceReference
     classOption := config.classOption
     callingTsap := config.localTsap
     calledTsap
     tpduSizeExponent := config.tpduSizeExponent
-  } connectDeadline config.route
-  try
-    let reference : UInt16 := 1
-    let request ← inputOrThrow <| S7.encodeSetupCommunication reference
-    let setupDeadline := Transport.earlierReceiveDeadline connectDeadline
-      (← Transport.receiveDeadline config.operationTimeoutMs)
-    Transport.sendDataUntil connection.socket request setupDeadline
-    let response ← orThrow <| S7.decodeResponse
-      (← Transport.receiveDataUntil connection.socket setupDeadline)
-    let setup ← decodeOrThrow <| S7.decodeSetupCommunication reference response
-    orThrow <| COTP.validateDataPayloadBudget connection.tpduSizeExponent
-      setup.pduLength.toNat
-    Transport.checkReceiveDeadline connectDeadline
-    return (connection, setup)
-  catch error =>
-    Transport.close connection.socket
-    throw error
+  } config.route connectDeadline (Transport.uniqueAddresses addresses).toList
 
 def Client.connect (config : ClientConfig) : IO Client := do
   Transport.validateTimeoutMs config.connectTimeoutMs
@@ -609,66 +597,21 @@ def Client.readProcessImagePartitions (client : Client) (ob : Option UInt16 := n
     | some ob => (0x0225, ob)
   client.readSzlValue szlId index fun szl => orThrow <| S7.decodeProcessImagePartitions szl
 
-private def Client.readAreaChunk (client : Client) (range : S7.MemoryRange)
-    (deadline : Option Nat) (retries : Nat) :
-    IO { data : ByteArray // data.size = range.count * range.area.elementSize } := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeAreaRead reference range
-  let pduLength ← client.negotiatedPduLength
-  if request.size > pduLength.toNat then
-    throw <| ClientError.invalidInput s!"request exceeds negotiated PDU length {pduLength}"
-  let expectedSize := range.count * range.area.elementSize
-  if expectedSize + 18 > pduLength.toNat then
-    throw <| ClientError.invalidInput s!"response would exceed negotiated PDU length {pduLength}"
-  let response ← client.exchangeWithRetries reference request retries false deadline .readOnly
-  match hdecode : S7.decodeAreaRead reference range.area expectedSize response with
-  | .error (.remoteFailure _ message) => throw <| ClientError.plcRejected message
-  | .error error => throw <| ClientError.protocol (reprStr error)
-  | .ok payload =>
-      return ⟨payload, S7.decodeAreaRead_size reference range.area expectedSize response
-        payload hdecode⟩
+/-- The client during one transfer. -/
+private def Client.session (client : Client) (deadline : Option Nat) :
+    Exchange.Session IO Transport.Connection where
+  toLink := client.link deadline
+  freshReference := client.freshReference
+  pduLength := client.negotiatedPduLength
+  maxStale := client.config.maxStaleResponses
+  allowMutatingRetries := client.config.allowPotentiallyMutatingRetries
 
-private def Client.writeAreaChunk (client : Client) (range : S7.MemoryRange)
-    (payload : ByteArray) (deadline : Option Nat) (retries : Nat)
-    (chunkByteOffset : Nat := 0) : IO Unit := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeAreaWrite reference range payload
-  let pduLength ← client.negotiatedPduLength
-  if request.size > pduLength.toNat then
-    throw <| ClientError.invalidInput s!"request exceeds negotiated PDU length {pduLength}"
-  Transport.checkReceiveDeadline deadline
-  unless ← client.isConnected do throw <| ClientError.disconnected "S7 client is disconnected"
-  let response ← client.exchangeWithRetries reference request retries false deadline .potentiallyMutating
-    (client.writeProgress.modify WriteProgress.State.replay)
-    (do client.writeProgress.set (← orThrow <| (← client.writeProgress.get).sent #[{ range, chunkByteOffset }]))
-  decodeOrThrow <| S7.decodeDbWrite reference response
-  client.writeProgress.set (← orThrow <| (← client.writeProgress.get).acknowledge #[.success])
-
-private def Client.readAreaChunks (client : Client) (area : S7.Area)
-    (dbNumber : UInt16) (start : Nat) (consumed : Nat) (chunks : List Nat)
-    (result : Chunking.ReadAssembly area.elementSize consumed) (deadline : Option Nat)
-    (retries : Nat) :
-    IO (Chunking.ReadAssembly area.elementSize (consumed + chunks.sum)) :=
-  -- The loop is `IOPlan.readAreaLoop`; `IOPlan.readAreaLoop_log` proves its requests.
-  IOPlan.readAreaLoop area dbNumber start
-    (fun range retries => client.readAreaChunk range deadline retries) consumed chunks result retries
-
-/-- Internal transfer result retains the byte-count proof through the IO loop. -/
+/-- `Exchange.readArea` on the client's connection; `Exchange.readArea_ok` proves that its
+    bytes are those of the replies to its planned requests. -/
 private def Client.readAreaChecked (client : Client) (area : S7.Area) (dbNumber : UInt16)
     (start count : Nat) (deadline : Option Nat) (retries : Nat) :
-    IO { data : ByteArray // data.size = count * area.elementSize } := do
-  if hzero : count = 0 then
-    return ⟨ByteArray.empty, by simp [hzero]⟩
-  inputOrThrow <| MultiValidation.range { area, dbNumber, start, count }
-  let pduLength ← client.negotiatedPduLength
-  let maxCount := MultiValidation.readMaximum pduLength.toNat area
-  if hmaximum : maxCount = 0 then
-    throw <| ClientError.protocol s!"negotiated PDU length {pduLength} cannot hold a read item"
-  else
-    let assembled ← client.readAreaChunks area dbNumber start 0
-      (Chunking.counts count maxCount) (Chunking.ReadAssembly.empty area.elementSize) deadline retries
-    return ⟨assembled.data, Chunking.ReadAssembly.complete_size count maxCount
-      area.elementSize hmaximum assembled⟩
+    IO { data : ByteArray // data.size = count * area.elementSize } :=
+  Exchange.readArea (client.session deadline) area dbNumber start count retries
 
 def Client.readArea (client : Client) (area : S7.Area) (dbNumber : UInt16)
     (start count : Nat) : IO ByteArray := do
@@ -681,48 +624,17 @@ def Client.readArea (client : Client) (area : S7.Area) (dbNumber : UInt16)
         client.closeCurrent
       throw error
 
-private def Client.writeAreaChunks (client : Client) (area : S7.Area)
-    (dbNumber : UInt16) (start offset : Nat) (payload : ByteArray)
-    (chunks : List Nat) (hcoverage : offset + chunks.sum * area.elementSize = payload.size)
-    (deadline : Option Nat) (retries : Nat) :
-    IO Unit :=
-  -- The loop is `IOPlan.writeAreaLoop`; `IOPlan.writeAreaLoop_log` proves its requests.
-  IOPlan.writeAreaLoop area dbNumber start payload
-    (fun range bytes retries chunkByteOffset =>
-      client.writeAreaChunk range bytes deadline retries chunkByteOffset)
-    offset chunks hcoverage retries
-
+/-- `Exchange.writeArea` on the client's connection, noting each send and acknowledgement;
+    `Exchange.writeArea_sends` proves which writes it sends. -/
 private def Client.writeAreaChecked (client : Client) (area : S7.Area) (dbNumber : UInt16)
-    (start : Nat) (payload : ByteArray) (deadline : Option Nat) (retries : Nat) : IO Unit := do
-  if payload.isEmpty then
-    return
-  if haligned : payload.size % area.elementSize ≠ 0 then
-    throw <| ClientError.invalidInput
-      s!"payload size {payload.size} is not aligned to {area.elementSize}-byte elements"
-  else
-    inputOrThrow <| MultiValidation.range {
-      area, dbNumber, start, count := payload.size / area.elementSize
-    }
-    have hsize : payload.size / area.elementSize * area.elementSize = payload.size := by
-      have hmod : payload.size % area.elementSize = 0 := by omega
-      have := Nat.div_add_mod payload.size area.elementSize
-      simpa [hmod, Nat.mul_comm] using this
-    let pduLength ← client.negotiatedPduLength
-    let availableBytes := pduLength.toNat - 28
-    let lengthLimitedBytes := if area.dataTransportSize == S7.octetTransportSize then
-      S7.maxSectionSize
-    else
-      S7.maxSectionSize / 8
-    let maxCount := min S7.maxSectionSize
-      (min availableBytes lengthLimitedBytes / area.elementSize)
-    if hmaximum : maxCount = 0 then
-      throw <| ClientError.protocol s!"negotiated PDU length {pduLength} cannot hold a write item"
-    else
-      inputOrThrow <| MultiValidation.writeFits pduLength.toNat
-        { area, dbNumber, start, count := payload.size / area.elementSize }
-      client.writeAreaChunks area dbNumber start 0 payload
-        (Chunking.counts (payload.size / area.elementSize) maxCount) (by
-          simpa [Chunking.counts_sum _ _ hmaximum] using hsize) deadline retries
+    (start : Nat) (payload : ByteArray) (deadline : Option Nat) (retries : Nat) : IO Unit :=
+  Exchange.writeArea (client.session deadline) {
+    sending := fun range chunkByteOffset => do
+      client.writeProgress.set (← orThrow <| (← client.writeProgress.get).sent #[{ range, chunkByteOffset }])
+    replaying := client.writeProgress.modify WriteProgress.State.replay
+    acknowledged := do
+      client.writeProgress.set (← orThrow <| (← client.writeProgress.get).acknowledge #[.success])
+  } area dbNumber start payload retries
 
 /-- Structured wire-chunk progress, including an uncertain final write after
     acknowledgement loss. Earlier successful chunks are not rolled back. -/

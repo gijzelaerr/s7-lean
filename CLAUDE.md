@@ -30,6 +30,14 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   abstract connection; `Client.exchangeWithRetries` runs it on the socket.
 - `LeanS7/ExchangeAssurance.lean`: proofs that it sends a mutating request at most once, returns only the reply to its
   request, and leaves the client disconnected after a failure, whatever the connection does.
+- `LeanS7/ConnectSetup.lean`: setting up a connection (addresses in turn, COTP connection, S7 setup) over abstract
+  sockets; `Transport` and `Client.connect` run it on TCP.
+- `LeanS7/ConnectSetupAssurance.lean`: proofs of what a setup sends and accepts, and that every socket but the returned
+  one is closed, whatever the network does.
+- `LeanS7/AreaTransfer.lean`: one service (its request and what the reply means) and whole area reads and writes over
+  the exchange; the client's area operations run it.
+- `LeanS7/AreaTransferAssurance.lean`: proofs that a read's bytes are those of the replies to its planned requests, and
+  that a write sends only its planned pieces, in order, each once.
 - `LeanS7/BatchLoopAssurance.lean`: the batching loop with the client's planners fits every batch in the negotiated PDU.
 - `LeanS7/BatchEncoderAssurance.lean`: actual multi-item encoder sizes and planner correspondence.
 - `LeanS7/RetryPolicy.lean`: conservative operation-aware replay policy.
