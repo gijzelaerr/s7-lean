@@ -5,6 +5,7 @@ import LeanS7.Value
 import LeanS7.Chunking
 import LeanS7.MultiValidation
 import LeanS7.IOPlan
+import LeanS7.Exchange
 import LeanS7.Download
 import LeanS7.Upload
 import LeanS7.UserDataAssembly
@@ -165,32 +166,6 @@ private def Client.closeCurrent (client : Client) : IO Unit := do
     try Transport.disconnect connection client.config.operationTimeoutMs catch _ => pure ()
   client.applyLifecycleEvent .transportClosed
 
-private def Client.exchangeBytesCurrent (client : Client) (reference : UInt16)
-    (request : ByteArray) (transferDeadline : Option Nat := none)
-    (beforeSend : IO Unit := pure ()) : IO ByteArray := do
-  Transport.checkReceiveDeadline transferDeadline
-  let some connection ← client.connection.get
-    | throw <| ClientError.disconnected "S7 client is disconnected"
-  beforeSend
-  Transport.sendData connection.socket request client.config.operationTimeoutMs
-  let pduLength ← client.currentPduLength.get
-  let deadline := Transport.earlierReceiveDeadline
-    (← Transport.receiveDeadline client.config.operationTimeoutMs) transferDeadline
-  let mut waiting := Correlation.Waiting.start reference client.config.maxStaleResponses
-  for _ in [0:client.config.maxStaleResponses + 1] do
-    let response ← Transport.receiveDataUntil connection.socket deadline
-      pduLength.toNat
-    match Correlation.step waiting (← orThrow <| S7.decodePduReference response) with
-    | .deliver => return response
-    | .skipStale next => waiting := next
-    | .tooManyStale => break
-  throw <| ClientError.protocol s!"too many stale S7 responses while waiting for reference {reference}"
-
-private def Client.exchangeCurrent (client : Client) (reference : UInt16)
-    (request : ByteArray) (transferDeadline : Option Nat := none)
-    (beforeSend : IO Unit := pure ()) : IO S7.Response := do
-  orThrow <| S7.decodeResponse (← client.exchangeBytesCurrent reference request transferDeadline beforeSend)
-
 private def Client.reconnect (client : Client) : IO Unit := do
   client.closeCurrent
   let previousPduLength ← client.currentPduLength.get
@@ -203,63 +178,44 @@ private def Client.reconnect (client : Client) : IO Unit := do
   client.applyLifecycleEvent .reconnected
   client.currentPduLength.set setup.pduLength
 
-/-- The retry budget after a failure as a number below `remaining`, so the retry loop ends. -/
-private def retryBudgetBelow (remaining : Nat) (closed : Bool) (kind : ClientErrorKind)
-    (safety : RetrySafety) (allow : Bool) : Option (Fin remaining) :=
-  match h : retryBudgetAfter remaining closed kind safety allow with
-  | none => none
-  | some n => some ⟨n, by
-      have := (retryBudgetAfter_invariants remaining n closed kind safety allow h).2.2.2.2
-      omega⟩
+/-- The client's connection as the exchange sees it, within a whole transfer's deadline. -/
+private def Client.link (client : Client) (transferDeadline : Option Nat) :
+    Exchange.Link IO Transport.Connection where
+  checkDeadline := Transport.checkReceiveDeadline transferDeadline
+  isConnected := client.isConnected
+  isClosed := return (← client.state.get) == .closed
+  current := do
+    let some connection ← client.connection.get
+      | throw <| ClientError.disconnected "S7 client is disconnected"
+    return connection
+  send connection request := Transport.sendData connection.socket request client.config.operationTimeoutMs
+  replyDeadline := do
+    let operation ← Transport.receiveDeadline client.config.operationTimeoutMs
+    return Transport.earlierReceiveDeadline operation transferDeadline
+  receive connection deadline := do
+    Transport.receiveDataUntil connection.socket deadline (← client.currentPduLength.get).toNat
+  close := client.closeCurrent
+  reconnect := client.reconnect
 
+/-- `Exchange.exchange` on the client's connection; `ExchangeAssurance` proves what it sends
+    and which reply it returns. -/
 private def Client.exchangeWithRetries (client : Client) (reference : UInt16)
     (request : ByteArray) (remainingRetries : Nat) (reconnectFirst : Bool := false)
     (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating)
-    (onReplay : IO Unit := pure ()) (beforeSend : IO Unit := pure ()) : IO S7.Response := do
-  let attempt (reconnect : Bool) : IO (Except (IO.Error × Bool) S7.Response) := do
-    -- Retry only a failure of this already-live operation, not a fresh request
-    -- admitted behind an operation that poisoned or closed the session.
-    unless reconnect || (← client.isConnected) do
-      throw <| ClientError.disconnected "S7 client is disconnected"
-    let attempted ← IO.mkRef false
-    try
-      Transport.checkReceiveDeadline transferDeadline
-      if reconnect then
-        client.reconnect
-      return .ok (← client.exchangeCurrent reference request transferDeadline
-        (do attempted.set true; beforeSend))
-    catch error =>
-      client.closeCurrent
-      return .error (error, ← attempted.get)
-  let next (failure : IO.Error × Bool) (remaining : Nat) : IO (Option (Fin remaining)) := do
-    let budget := retryBudgetBelow remaining ((← client.state.get) == .closed)
-      (classifyClientError failure.1) safety client.config.allowPotentiallyMutatingRetries
-    if budget.isSome && failure.2 then onReplay
-    return budget
-  match ← IOPlan.retryLoop attempt next remainingRetries reconnectFirst with
-  | .ok response => return response
-  | .error (error, _) => throw error
+    (onReplay : IO Unit := pure ()) (beforeSend : IO Unit := pure ()) : IO S7.Response :=
+  Exchange.exchange (client.link transferDeadline) {
+    reference, bytes := request, maxStale := client.config.maxStaleResponses, beforeSend, onReplay
+    interpret := fun raw => (S7.decodeResponse raw).mapError fun error => ClientError.protocol (reprStr error)
+  } safety client.config.allowPotentiallyMutatingRetries remainingRetries reconnectFirst
 
+/-- `exchangeWithRetries`, returning the reply's bytes undecoded. -/
 private def Client.exchangeBytesWithRetries (client : Client) (reference : UInt16)
     (request : ByteArray) (remainingRetries : Nat) (reconnectFirst : Bool := false)
-    (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating) : IO ByteArray := do
-  let attempt (reconnect : Bool) : IO (Except IO.Error ByteArray) := do
-    unless reconnect || (← client.isConnected) do
-      throw <| ClientError.disconnected "S7 client is disconnected"
-    try
-      Transport.checkReceiveDeadline transferDeadline
-      if reconnect then
-        client.reconnect
-      return .ok (← client.exchangeBytesCurrent reference request transferDeadline)
-    catch error =>
-      client.closeCurrent
-      return .error error
-  let next (error : IO.Error) (remaining : Nat) : IO (Option (Fin remaining)) := do
-    return retryBudgetBelow remaining ((← client.state.get) == .closed)
-      (classifyClientError error) safety client.config.allowPotentiallyMutatingRetries
-  match ← IOPlan.retryLoop attempt next remainingRetries reconnectFirst with
-  | .ok raw => return raw
-  | .error error => throw error
+    (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating) : IO ByteArray :=
+  Exchange.exchange (client.link transferDeadline) {
+    reference, bytes := request, maxStale := client.config.maxStaleResponses, interpret := .ok
+    beforeSend := pure (), onReplay := pure ()
+  } safety client.config.allowPotentiallyMutatingRetries remainingRetries reconnectFirst
 
 private def Client.serialized (client : Client) (operation : IO α) : IO α := do
   let gate : IO.Promise Unit ← IO.Promise.new

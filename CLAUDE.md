@@ -26,6 +26,10 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
 - `LeanS7/IOPlanAssurance.lean`: proofs that those loops issue exactly the planned chunk requests, and that the
   multi-item batching loop (`batchLoop`) sends every item once, in order, and that the retry loop (`retryLoop`)
   makes one attempt plus at most its budget in reconnecting retries.
+- `LeanS7/Exchange.lean`: one request and its reply (send, wait for its reference, reconnect and retry) over an
+  abstract connection; `Client.exchangeWithRetries` runs it on the socket.
+- `LeanS7/ExchangeAssurance.lean`: proofs that it sends a mutating request at most once, returns only the reply to its
+  request, and leaves the client disconnected after a failure, whatever the connection does.
 - `LeanS7/BatchLoopAssurance.lean`: the batching loop with the client's planners fits every batch in the negotiated PDU.
 - `LeanS7/BatchEncoderAssurance.lean`: actual multi-item encoder sizes and planner correspondence.
 - `LeanS7/RetryPolicy.lean`: conservative operation-aware replay policy.
