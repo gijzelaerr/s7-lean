@@ -20,6 +20,7 @@ import LeanS7.ExchangeAssurance
 import LeanS7.AreaTransferAssurance
 import LeanS7.MultiTransferAssurance
 import LeanS7.ServiceTransferAssurance
+import LeanS7.DownloadTransferAssurance
 import LeanS7.ConnectSetupAssurance
 import LeanS7.BatchLoopAssurance
 import LeanS7.Assurance

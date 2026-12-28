@@ -22,12 +22,12 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
 - `LeanS7/Chunking.lean`: proved transfer chunk plans and coverage bounds.
 - `LeanS7/MultiValidation.lean`: whole logical-range/write-request validation before IO.
 - `LeanS7/IOPlan.lean`: monad-generic chunk loops that the client's area and multi-item
-  reads/writes run in IO, and the retry loop of `exchangeWithRetries`.
+  reads/writes run in IO, and the retry loop of `Exchange.exchange`.
 - `LeanS7/IOPlanAssurance.lean`: proofs that those loops issue exactly the planned chunk requests, and that the
   multi-item batching loop (`batchLoop`) sends every item once, in order, and that the retry loop (`retryLoop`)
   makes one attempt plus at most its budget in reconnecting retries.
 - `LeanS7/Exchange.lean`: one request and its reply (send, wait for its reference, reconnect and retry) over an
-  abstract connection; `Client.exchangeWithRetries` runs it on the socket.
+  abstract connection; `Client.link` runs it on the socket.
 - `LeanS7/ExchangeAssurance.lean`: proofs that it sends a mutating request at most once, returns only the reply to its
   request, and leaves the client disconnected after a failure, whatever the connection does.
 - `LeanS7/ConnectSetup.lean`: setting up a connection (addresses in turn, COTP connection, S7 setup) over abstract
@@ -47,6 +47,10 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   over the exchange; the client's operations run them.
 - `LeanS7/ServiceTransferAssurance.lean`: proofs that each returns what replies to its own requests hold, and that a
   service that may change something is sent at most once.
+- `LeanS7/DownloadTransfer.lean`: the PLC-driven block download (request, answering the PLC's jobs, insertion);
+  `Client.downloadBlock` runs it.
+- `LeanS7/DownloadTransferAssurance.lean`: proofs that it sends the block in order and without gaps, and inserts it only
+  after the PLC took all of it.
 - `LeanS7/BatchLoopAssurance.lean`: the batching loop with the client's planners fits every batch in the negotiated PDU.
 - `LeanS7/BatchEncoderAssurance.lean`: actual multi-item encoder sizes and planner correspondence.
 - `LeanS7/RetryPolicy.lean`: conservative operation-aware replay policy.

@@ -8,8 +8,7 @@ import LeanS7.IOPlan
 import LeanS7.Exchange
 import LeanS7.AreaTransfer
 import LeanS7.MultiTransfer
-import LeanS7.ServiceTransfer
-import LeanS7.Download
+import LeanS7.DownloadTransfer
 import LeanS7.Lifecycle
 import LeanS7.Correlation
 import LeanS7.RetryPolicy
@@ -185,18 +184,7 @@ private def Client.link (client : Client) (transferDeadline : Option Nat) :
   close := client.closeCurrent
   reconnect := client.reconnect
 
-/-- `Exchange.exchange` on the client's connection; `ExchangeAssurance` proves what it sends
-    and which reply it returns. -/
-private def Client.exchangeWithRetries (client : Client) (reference : UInt16)
-    (request : ByteArray) (remainingRetries : Nat) (reconnectFirst : Bool := false)
-    (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating)
-    (onReplay : IO Unit := pure ()) (beforeSend : IO Unit := pure ()) : IO S7.Response :=
-  Exchange.exchange (client.link transferDeadline) {
-    reference, bytes := request, maxStale := client.config.maxStaleResponses, beforeSend, onReplay
-    interpret := fun raw => (S7.decodeResponse raw).mapError fun error => ClientError.protocol (reprStr error)
-  } safety client.config.allowPotentiallyMutatingRetries remainingRetries reconnectFirst
-
-/-- `exchangeWithRetries`, returning the reply's bytes undecoded. -/
+/-- `Exchange.exchange` on the client's connection, returning the reply's bytes undecoded. -/
 private def Client.exchangeBytesWithRetries (client : Client) (reference : UInt16)
     (request : ByteArray) (remainingRetries : Nat) (reconnectFirst : Bool := false)
     (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating) : IO ByteArray :=
@@ -408,78 +396,16 @@ def Client.compress (client : Client) : IO Unit :=
 def Client.copyRamToRom (client : Client) : IO Unit :=
   client.controlService S7.encodeCopyRamToRom
 
-private def Client.receiveServerJob (client : Client) (transferDeadline : Option Nat) : IO S7.JobPdu := do
-  Transport.checkReceiveDeadline transferDeadline
-  let some connection ← client.connection.get
-    | throw <| ClientError.disconnected "S7 client is disconnected"
-  let pduLength ← client.currentPduLength.get
-  orThrow <| S7.decodeJobPdu
-    (← Transport.receiveDataUntil connection.socket
-      (Transport.earlierReceiveDeadline
-        (← Transport.receiveDeadline client.config.operationTimeoutMs) transferDeadline) pduLength.toNat)
-
-private def Client.sendServerResponse (client : Client) (response : ByteArray) : IO Unit := do
-  let some connection ← client.connection.get
-    | throw <| ClientError.disconnected "S7 client is disconnected"
-  Transport.sendData connection.socket response client.config.operationTimeoutMs
-
-private def Client.serveDownloadFragments (client : Client) (blockType : S7.BlockType)
-    (number : Nat) (blockData : ByteArray) (state : Download.State blockData)
-    (maxSlice fragmentNumber : Nat) (deadline : Option Nat) : IO (Download.State blockData) := do
-  if hlimit : fragmentNumber >= 65536 then
-    throw <| ClientError.protocol "block download exceeded the 65536-fragment safety limit"
-  else
-    let job ← client.receiveServerJob deadline
-    decodeOrThrow <| S7.validateDownloadServiceRequest job S7.downloadFunction blockType number
-    let some fragment := Download.nextFragment blockData state maxSlice
-      | throw <| ClientError.protocol "unexpected PLC download fragment request"
-    let isLast := fragment.after.phase == .awaitingEnd
-    let response ← inputOrThrow <|
-      S7.encodeDownloadFragmentResponse job.reference isLast fragment.chunk
-    Transport.checkReceiveDeadline deadline
-    client.sendServerResponse response
-    if isLast then return fragment.after
-    have : 65536 - (fragmentNumber + 1) < 65536 - fragmentNumber := by omega
-    client.serveDownloadFragments blockType number blockData fragment.after maxSlice (fragmentNumber + 1) deadline
-termination_by 65536 - fragmentNumber
-
 /-- Download a complete load-memory block returned by `fullUpload`. Classic S7
     download is PLC-driven: after the initial request the PLC asks for each
-    fragment, then the client inserts the transferred block. -/
+    fragment, then the client inserts the transferred block. `Exchange.download_sends`
+    proves that it is inserted only after the PLC took all of it. -/
 def Client.downloadBlock (client : Client) (blockType : S7.BlockType) (number : Nat)
     (blockData : ByteArray) : IO Unit :=
   client.serialized do
     try
-      if blockData.size < 36 then
-        throw <| ClientError.invalidInput "download data must contain a 36-byte compact block header"
-      let (mc7Size, _) ← orThrow <| ({ data := blockData, offset := 34 } : Cursor).readUInt16BE
-      if 36 + mc7Size.toNat > blockData.size then
-        throw <| ClientError.invalidInput "compact block header declares more MC7 data than supplied"
       let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
-      let startReference ← client.freshReference
-      let startRequest ← inputOrThrow <| S7.encodeRequestDownload startReference blockType number
-        blockData.size mc7Size.toNat
-      let startResponse ← client.exchangeWithRetries startReference startRequest
-        client.config.reconnectRetries false deadline
-      decodeOrThrow <| S7.decodeRequestDownloadAck startReference startResponse
-      let pduLength ← client.negotiatedPduLength
-      if pduLength.toNat <= 18 then
-        throw <| ClientError.protocol "negotiated PDU is too small for block download"
-      let some ready := Download.acknowledge (Download.start blockData)
-        | throw <| ClientError.lifecycle "download request acknowledgement was not accepted"
-      let transferred ← client.serveDownloadFragments blockType number blockData ready
-        (pduLength.toNat - 18) 0 deadline
-      let ended ← client.receiveServerJob deadline
-      decodeOrThrow <| S7.validateDownloadServiceRequest ended S7.downloadEndedFunction
-        blockType number
-      let some _ := Download.finish blockData transferred
-        | throw <| ClientError.protocol "PLC ended an incomplete block download"
-      Transport.checkReceiveDeadline deadline
-      client.sendServerResponse (← inputOrThrow <| S7.encodeDownloadEndedResponse ended.reference)
-      let insertReference ← client.freshReference
-      let insertRequest ← inputOrThrow <| S7.encodeInsertBlock insertReference blockType number
-      let insertResponse ← client.exchangeWithRetries insertReference insertRequest 0 false deadline
-      decodeOrThrow <| S7.decodePlcControl insertReference S7.startFunction insertResponse
+      Exchange.download (client.session deadline) blockType number blockData client.config.reconnectRetries
     catch error =>
       client.closeCurrent
       throw error
