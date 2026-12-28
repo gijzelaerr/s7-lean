@@ -413,4 +413,110 @@ theorem renderNodeS7?_of_form (t : Tag) (hf : NodeS7Form t) : renderNodeS7? t = 
     have hnb : wstringType ++ '[' :: (digits n ++ [']']) ≠ boolType := by simp [wstringType, boolType]
     simp [hnb, textType_text wstringType n (by decide)]
 
+/-! ## Dialect dispatch -/
+
+/-- `parse_tag` on PLC4X text picks PLC4X, strict or not. -/
+theorem parseDialect_renderPlc4x (t : Tag) (hw : WellFormed t) (strict : Bool) :
+    parseDialect (renderPlc4x t) strict = .ok (.plc4x, t) := by
+  have hchars := renderPlc4x_chars t hw
+  have hcomma : ',' ∉ renderPlc4x t := fun h => absurd (hchars _ h) (by decide)
+  have hcolon : ':' ∈ renderPlc4x t := by
+    unfold renderPlc4x
+    simp only
+    split <;> split <;> simp
+  simp only [parseDialect, strip_render _ hchars, hcomma, hcolon, ite_true, ite_false, parsePlc4x_renderPlc4x t hw]
+  rfl
+
+theorem strip_nodeChars (s : List Char) (hs : ∀ c ∈ s, nodeChar c = true) : strip s = s := by
+  apply strip_of_ends
+  · intro c hc; exact (nodeChar_spec c (hs c (List.mem_of_head? hc))).1
+  · intro c hc; exact (nodeChar_spec c (hs c (List.mem_reverse.mp (List.mem_of_head? hc)))).1
+
+/-- A nodeS7 body has no comma and no colon. -/
+theorem nodeS7Body_chars (t : Tag) (hf : NodeS7Form t) :
+    ∀ c ∈ nodeS7Body t, nodeChar c = true ∧ c ≠ ',' ∧ c ≠ ':' := by
+  have hdig (n : Nat) : ∀ c ∈ digits n, nodeChar c = true ∧ c ≠ ',' ∧ c ≠ ':' := fun c hc =>
+    ⟨nodeChar_digits n c hc, fun h => (sep_not_mem_digits n).2.2.2 (h ▸ hc), fun h => (sep_not_mem_digits n).1 (h ▸ hc)⟩
+  have hup (c : Char) (h : isAsciiUpper c = true) : nodeChar c = true ∧ c ≠ ',' ∧ c ≠ ':' :=
+    ⟨nodeChar_upper c h, by rintro rfl; exact absurd h (by decide), by rintro rfl; exact absurd h (by decide)⟩
+  have hdot : nodeChar '.' = true ∧ '.' ≠ ',' ∧ '.' ≠ ':' := by decide
+  obtain ⟨area, db, offset, bit, datatype, count⟩ := t
+  obtain ⟨htype, _, _⟩ := hf
+  simp only at htype
+  intro x hx
+  cases htype with
+  | bool bit _ =>
+    simp only [nodeS7Body, ite_true, List.mem_append, List.mem_cons] at hx
+    rcases hx with (hx | hx) | rfl | hx
+    · split at hx
+      · simp only [List.mem_singleton] at hx; subst hx; exact hup _ (by decide)
+      · simp at hx
+    · exact hdig _ _ hx
+    · exact hdot
+    · exact hdig _ _ hx
+  | code _ c hm =>
+    obtain ⟨_, hu, _, hb, _, _, hn, hl⟩ := nodeS7Codes_spec _ hm
+    simp only [nodeS7Body, hb, ite_false, textType_name datatype hn, hl, Option.getD_some, List.mem_append] at hx
+    exact hx.elim (fun h => hup _ (hu _ h)) (hdig _ _)
+  | string n =>
+    have hnb : stringType ++ '[' :: (digits n ++ [']']) ≠ boolType := by simp [stringType, boolType]
+    simp only [nodeS7Body, hnb, ite_false, textType_text stringType n (by decide),
+      lengthText_text stringType n (by decide), ite_true, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with (rfl | hx) | rfl | hx
+    · exact hup _ (by decide)
+    · exact hdig _ _ hx
+    · exact hdot
+    · exact hdig _ _ hx
+  | wstring n =>
+    have hnb : wstringType ++ '[' :: (digits n ++ [']']) ≠ boolType := by simp [wstringType, boolType]
+    have hns : wstringType ≠ stringType := by decide
+    simp only [nodeS7Body, hnb, ite_false, textType_text wstringType n (by decide),
+      lengthText_text wstringType n (by decide), hns, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with ((rfl | rfl) | hx) | rfl | hx
+    · exact hup _ (by decide)
+    · exact hup _ (by decide)
+    · exact hdig _ _ hx
+    · exact hdot
+    · exact hdig _ _ hx
+
+/-- `parse_tag` on the nodeS7 text of a data-block tag picks nodeS7, strict or not. -/
+theorem parseDialect_renderNodeS7_db (t : Tag) (hf : NodeS7Form t) (h : t.area = .db) (strict : Bool) :
+    parseDialect (renderNodeS7 t) strict = .ok (.nodeS7, t) := by
+  have hbody := nodeS7Body_chars t hf
+  have hs : renderNodeS7 t = ['D', 'B'] ++ digits t.db ++ ',' :: nodeS7Body t := by simp [renderNodeS7, h]
+  have hchars : ∀ c ∈ renderNodeS7 t, nodeChar c = true := by
+    intro c hc
+    rw [hs] at hc
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with ((rfl | rfl) | hc) | rfl | hc
+    · decide
+    · decide
+    · exact nodeChar_digits _ _ hc
+    · decide
+    · exact (hbody _ hc).1
+  have hcomma : ',' ∈ renderNodeS7 t := by rw [hs]; simp
+  simp only [parseDialect, strip_nodeChars _ hchars, hcomma, ite_true, parseNodeS7_renderNodeS7 t hf]
+  rfl
+
+/-- Outside a data block nodeS7 text (`MW20`) has neither a comma nor a colon: `parse_tag` reads
+    it as nodeS7, and refuses it as ambiguous in strict mode. -/
+theorem parseDialect_renderNodeS7_area (t : Tag) (hf : NodeS7Form t) (h : t.area ≠ .db) (strict : Bool) :
+    parseDialect (renderNodeS7 t) strict = if strict then .error "ambiguous tag syntax" else .ok (.nodeS7, t) := by
+  have hbody := nodeS7Body_chars t hf
+  have hs : renderNodeS7 t = areaPrefix t.area ++ nodeS7Body t := by
+    obtain ⟨area, _, _, _, _, _⟩ := t
+    cases area <;> simp_all [renderNodeS7]
+  have hall : ∀ c ∈ renderNodeS7 t, nodeChar c = true ∧ c ≠ ',' ∧ c ≠ ':' := by
+    intro c hc
+    rw [hs] at hc
+    refine (List.mem_append.mp hc).elim (fun h' => ?_) (hbody c)
+    have : ∀ area : Area, ∀ c ∈ areaPrefix area, nodeChar c = true ∧ c ≠ ',' ∧ c ≠ ':' := by
+      intro area; cases area <;> decide
+    exact this _ _ h'
+  have hcomma : ',' ∉ renderNodeS7 t := fun h' => (hall _ h').2.1 rfl
+  have hcolon : ':' ∉ renderNodeS7 t := fun h' => (hall _ h').2.2 rfl
+  simp only [parseDialect, strip_nodeChars _ (fun c hc => (hall c hc).1), hcomma, hcolon, ite_false,
+    parseNodeS7_renderNodeS7 t hf]
+  cases strict <;> rfl
+
 end LeanS7.TagAddress

@@ -2,8 +2,8 @@
 
 Status (2026-12-16, end of day): phases 1 to 3 and 5 to 7 are done in s7-lean; phase 4's
 python-snap7 side (running the newer fuzz kinds in python-snap7's CI) is open. Every
-python-snap7 module has a Lean model fuzzed against it, 175 of 177 codecs are stated in a
-theorem (the two left are listed in [COVERAGE.md](../COVERAGE.md) with reasons), every client
+python-snap7 module has a Lean model fuzzed against it, every codec is stated in a
+theorem ([COVERAGE.md](../COVERAGE.md)), every client
 loop is total with its order and bound theorems, the port corpus holds every oracle kind
 (corpus 1.5.0), and TLA+ models cover replay, the async request path, transfers and BSEND
 receive. "Where s7-lean stands" below keeps the starting estimate; "The boundary" at the end
@@ -75,7 +75,7 @@ stays outside this definition.
 | Gap | What to prove | Size |
 | --- | --- | --- |
 | No codec coverage check | Port s7commplus-lean's check to `s7-lean-axioms` and add `docs/COVERAGE.md`: every `decode*`, `encode*` and `parse*` appears in a theorem or is listed with a reason | 1 PR |
-| Request encoders in no theorem (`encodeReadSzl`, `encodePlcStop`, `encodeSetClock`, `encodeStartUpload`, `encodeDeleteBlock`, `encodeSetPassword`, `encodeConnectionRequest` and about 23 more) | Each decodes back through the job decoder to its parameters, with its exact length | done, except `encodePassword` |
+| Request encoders in no theorem (`encodeReadSzl`, `encodePlcStop`, `encodeSetClock`, `encodeStartUpload`, `encodeDeleteBlock`, `encodeSetPassword`, `encodeConnectionRequest` and about 23 more) | Each decodes back through the job decoder to its parameters, with its exact length | done |
 | Typed SZL records | Field meaning, not only extent, where a public layout fixes it | done: `LeanS7.SzlRecords` models python-snap7's five typed getters |
 
 ## Gaps: implementations
@@ -146,7 +146,7 @@ Phase 7: what is proved, and what is not and stands on named evidence instead.
 | Part | State | Not proved, and the evidence instead |
 | --- | --- | --- |
 | Surface | Every python-snap7 module has a Lean model: client operations, values, tags, optimizer, DB specification, LOGO!, partner, PPI, discovery, server, SZL records | Serial ports and raw sockets (PPI, PN-DCP) are IO, outside the model |
-| Proof: codecs | 175 of 177 `decode*`/`encode*`/`parse*` codecs stated in a theorem; only `propext`, `Classical.choice` and `Quot.sound` | `encodePassword` (its XOR loops; known-answer tests) and `parseDialect` (dialect dispatch; the tag fuzzer), as COVERAGE.md lists |
+| Proof: codecs | Every `decode*`/`encode*`/`parse*` codec stated in a theorem; only `propext`, `Classical.choice` and `Quot.sound` | Nothing, at the floor COVERAGE.md describes |
 | Proof: python-snap7 parity | Every model is fuzzed against python-snap7 (or pnio-dcp) with accept-different 0 or every difference explained in COMPLETENESS.md | Fuzzing is evidence, not proof; the fuzzers run locally, not in python-snap7's CI (phase 4) |
 | Implementation: Lean client | The chunk, batching, retry and fragment loops are total, monad-generic and proved on a recording monad (`IOPlan`, `BatchLoopAssurance`), and so is the exchange every operation runs (`ExchangeAssurance`), area and multi-item reads and writes (`AreaTransferAssurance`, `MultiTransferAssurance`), the USER_DATA, control and upload operations (`ServiceTransferAssurance`), the block download (`DownloadTransferAssurance`), cutting received bytes into messages (`FramingAssurance`) and the connection setup (`ConnectSetupAssurance`) | The sockets and timeouts, and that IO behaves like the recording model; covered by the emulator runs (`integration/run.py`) and the CPU 315-2 DP reports |
 | Concurrency and faults | TLA+ models checked by TLC in CI ([tla/](../../tla/README.md)) | The models are abstractions, not refinements of the code; their counterexamples are replayed against python-snap7 once, not trace-validated |
