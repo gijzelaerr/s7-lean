@@ -67,13 +67,15 @@ one proposition, proved by `LeanS7.coreProtocolAssurance`.
 | Cutting received bytes into messages | `Framing`, `FramingAssurance` | `Framing.receiveData_ok` (a message is that of consecutive frames of the stream), `Framing.receiveData_delivers` (it arrives however TCP cuts it) |
 | Connection setup | `ConnectSetup`, `ConnectSetupAssurance` | `ConnectSetup.establish_ok` (confirmed and negotiated on one fresh socket), `ConnectSetup.establish_closes` (no socket left open), `ConnectSetup.establish_sends` |
 | Whole area reads and writes | `AreaTransfer`, `AreaTransferAssurance` | `Exchange.readArea_ok` (the bytes are those of the replies to the planned requests), `Exchange.writeArea_ok`, `Exchange.writeArea_sends` |
-| Request correlation and serialization | `Correlation`, `Lifecycle`, `RetryPolicy` | `Gate.mayStart_unique`, `Gate.mayStart_after_earlier`, `Gate.submit_sequence` |
+| Request correlation | `Correlation`, `Lifecycle`, `RetryPolicy` | `Correlation.earlier_reply_not_delivered` |
+| Concurrent calls on one client | `Correlation`, `SerializationAssurance` | `Serialization.started_in_order` and `Serialization.running_unique` (one at a time, in the order of the calls, in every interleaving of a model of the promise chain), `Serialization.never_refused`, `Serialization.progress` (no deadlock) |
+| Session password and block lists | `PasswordAssurance`, `BlockListAssurance` | `S7.encodePassword_spec`, `S7.encodePassword_eq_iff`, `S7.decodeBlockEntries_iff` |
 | Typed values and the clock | `Value`, `ValueCodecAssurance`, `ClockCodecAssurance` | `Value.decodeString_canonical`, `Value.decodeWString_canonical`, `getReal_putReal_surrounded_bits`, `S7.decodePlcDateTime_canonical` |
 | Tag addresses, LOGO!, partner frames | `TagAddress`, `Logo`, `Partner` | `TagAddress.parsePlc4x_renderPlc4x`, `Logo.parseVm_renderVm`, `Partner.decodeBsend_encodeBsend`, `Partner.decodeBsend_canonical` |
 | Standard-access DB layout | `DbLayout` | `DbLayout.layoutDb_disjoint`, `DbLayout.layoutDb_inside`, `DbLayout.layoutDb_aligned` |
 
-**Not proved:** the sockets themselves and their timeouts; that the IO promise chain realizes
-the proved gate order (a runtime check guards it); NaN payloads of REAL and LREAL; and
+**Not proved:** the sockets themselves and their timeouts; that Lean's runtime runs the promise
+chain as the model of it assumes (a runtime check guards it); NaN payloads of REAL and LREAL; and
 anything only a controller decides, such as field semantics, timezone and firmware
 behaviour. Those rest on the evidence below.
 
@@ -84,7 +86,7 @@ Optional checks need extra tools and are not part of the library.
 
 | Evidence | How to run | What it shows | Report |
 | --- | --- | --- | --- |
-| Checked theorems | `lake exe s7-lean-axioms` | Every theorem (5,344) uses only standard axioms; every theorem the docs cite exists; every codec is stated in a theorem or listed in [COVERAGE.md](docs/COVERAGE.md). | [completeness matrix](docs/COMPLETENESS.md) |
+| Checked theorems | `lake exe s7-lean-axioms` | Every theorem (5,963) uses only standard axioms; every theorem the docs cite exists; every codec is stated in a theorem or listed in [COVERAGE.md](docs/COVERAGE.md). | [completeness matrix](docs/COMPLETENESS.md) |
 | Conformance corpus | `lake exe s7-lean-conformance ...`, [release](https://github.com/gijzelaerr/s7-lean/releases/tag/corpus-v1-1.7.0) | Versioned, language-neutral vectors generated from the Lean model. | [corpus README](conformance/v1/README.md) |
 | Emulator, peers, native Snap7 | `python integration/run.py` (also on Windows) | The client against python-snap7's emulator, scripted fault peers and the official native Snap7 server. | [native interop](reports/native-interop-2026-09-24.md) |
 | python-snap7 differential | `python integration/python_snap7_consumer.py` | 590 corpus cases (every array; 113 added for conversations, continuations and operations) against python-snap7; a reviewed baseline per version. | [3.8.0](reports/python-snap7-3.8.0-2026-12-09.md), [3.5.0](reports/python-snap7-3.5.0-2026-11-19.md), [3.4.0](reports/python-snap7-3.4.0-2026-11-08.md), [3.3.1](reports/python-snap7-3.3.1-2026-11-02.md), [3.2.1](reports/python-snap7-3.2.1-2026-10-07.md), [fixes verified](reports/python-snap7-fixes-verified-2026-10-07.md) |
@@ -170,7 +172,7 @@ lake exe s7-lean-cli --host 192.0.2.10 read c 0 256
   outcomes and design.
 - [docs/COMPLETENESS.md](docs/COMPLETENESS.md): the completeness contract, a feature and
   assurance matrix, the decoder inventory and its gates.
-- [docs/COVERAGE.md](docs/COVERAGE.md): the codecs not yet stated in a theorem, which the
+- [docs/COVERAGE.md](docs/COVERAGE.md): the codecs not yet stated in a theorem (none), which the
   axiom audit checks.
 - [docs/EVIDENCE.md](docs/EVIDENCE.md): the corpora, transfer properties and seeded
   campaigns.

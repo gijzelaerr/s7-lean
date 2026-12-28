@@ -69,6 +69,10 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   kept-bits proofs; used by `Client.readTag`, `Client.readTags` and `Client.writeTag`.
 - `LeanS7/DbSpec.lean`: python-snap7's DB specification text (`parse_specification`) and where `Row.get_value`
   reads each entry, with round trips from entries and from `DbLayout` leaves; not used by the client.
+- `LeanS7/SerializationAssurance.lean`: a model of `Client.serialized`'s promise chain and proofs that concurrent calls
+  run one at a time, in order and without deadlock, in every interleaving.
+- `LeanS7/PasswordAssurance.lean`: which session passwords are accepted and what their scrambled bytes hold.
+- `LeanS7/BlockListAssurance.lean`: the block-list decoder accepts exactly the encodings of entry lists.
 - `LeanS7/RequestEncoderAssurance.lean`: every request encoder decodes back through `decodeJob` or
   `decodeUserDataRequest` to its exact sections and size.
 - `LeanS7/SequenceConformance.lean`: mixed multi-item and USER_DATA conversation vectors.

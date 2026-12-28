@@ -852,21 +852,27 @@ theorem decodePlcDateTime_canonical (payload : ByteArray) (value : PlcDateTime)
           i = 8 ∨ i = 9) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
         simp [Array.getElem_extract, ByteArray.getElem_eq_getElem_data]
 
-def encodePassword (password : String) : Except DecodeError ByteArray := do
+/-- Each byte is XORed with 0x55 and with the encoded byte two places before it (0 for the
+    first two), which `before` and `last` hold. -/
+def chainPassword (before last : UInt8) : List UInt8 → List UInt8
+  | [] => []
+  | byte :: rest =>
+    let encoded := (byte ^^^ 0x55) ^^^ before
+    encoded :: chainPassword last encoded rest
+
+/-- The eight bytes a session password stands for: its characters, then spaces. -/
+def passwordBytes (chars : List Char) : List UInt8 :=
+  chars.map (fun character => UInt8.ofNat character.toNat) ++ List.replicate (8 - chars.length) 0x20
+
+/-- The scrambled eight bytes of a session password, as `encodeSetPassword` sends them.
+    `encodePassword_spec` proves what they hold; scrambling is not encryption. -/
+def encodePassword (password : String) : Except DecodeError ByteArray :=
   let chars := password.toList
   if chars.isEmpty || chars.length > 8 then
     throw (.invalidField 0 "S7 session password must contain between 1 and 8 ASCII characters")
-  let mut raw := ByteArray.mk (Array.replicate 8 0x20)
-  for index in [0:chars.length] do
-    let character := chars[index]!
-    if character.toNat > 0x7f then
-      throw (.invalidField index "S7 session password must be ASCII")
-    raw := raw.set! index (UInt8.ofNat character.toNat)
-  let mut encoded := ByteArray.empty
-  for index in [0:8] do
-    let prior := if index < 2 then 0 else encoded[index - 2]!
-    encoded := encoded.push (UInt8.xor (UInt8.xor raw[index]! 0x55) prior)
-  return encoded
+  else match chars.findIdx? (·.toNat > 0x7f) with
+    | some index => throw (.invalidField index "S7 session password must be ASCII")
+    | none => return ByteArray.mk (chainPassword 0 0 (passwordBytes chars)).toArray
 
 def encodePlcStop (reference : UInt16) : Except EncodeError ByteArray :=
   encodeJob { reference, parameters := bytes #[stopFunction, 0, 0, 0, 0, 0, 9] ++

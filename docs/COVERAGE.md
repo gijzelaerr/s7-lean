@@ -19,16 +19,7 @@ for. The list below is the work left at that floor.
 
 ## Codecs without a theorem
 
-The session-password encoder: its XOR chain runs in two `for` loops, which the toolchain
-gives no lemmas for. Known-answer tests in `Tests.lean` and the native-client request
-comparisons (`NativeRequestTests`) stand in:
-
-- `LeanS7.S7.encodePassword`
-
-Dialect dispatch, outside the proved PLC4X and nodeS7 round trips; the differential fuzzer
-against python-snap7 stands in:
-
-- `LeanS7.TagAddress.parseDialect`
+None: every codec is stated in a theorem.
 
 ## Trust boundaries
 
@@ -37,5 +28,6 @@ What is not proved, by design or for now, and the evidence that stands in for a 
 | Boundary | Modules | Evidence instead |
 | --- | --- | --- |
 | The client's IO beyond its operations, its exchange and its connection setup: the sockets and their timeouts | `Client`, `Transport` | `IOPlan` proves the area and multi-item chunk loops, the multi-item batching loop and the retry loop on a recording exchange, `ConnectSetupAssurance` proves the connection setup on arbitrary sockets, `FramingAssurance` how received bytes are cut into messages on arbitrary streams, `ExchangeAssurance` proves the exchange itself for every fault and every incoming PDU, `AreaTransferAssurance` whole area reads and writes on top of it, `MultiTransferAssurance` multi-item reads and writes, `ServiceTransferAssurance` the USER_DATA, control and upload operations, `DownloadTransferAssurance` the block download, and every client loop (SZL, USER_DATA, upload and download fragments included) is total; everything else reads controller bytes only through the proved decoders; `integration/run.py`, the scripted peers and runs on real controllers |
+| Lean's concurrency runtime | `Client.serialized` | `Serialization.started_in_order`, `Serialization.running_unique` and `Serialization.progress` prove the order of concurrent calls for every interleaving of the steps of a model (`SerializationAssurance`) that shares `Gate` with the client. Assumed are that `IO.Ref.modifyGet` is atomic and that a task bound to a promise starts only when the promise is resolved. A runtime check in `Client.serialized` and `integration/concurrency.py` stand behind them |
 | Controller behaviour | Counter/timer addressing, SZL field meaning, service availability | The captures and hardware runs cited in COMPLETENESS.md (gate H1) |
 | TCP and sockets | Lean's `Std.Async.TCP` | Out of this repository's scope; deadline and close behaviour are tested (gate H2) |

@@ -26,6 +26,7 @@ import LeanS7.FramingAssurance
 import LeanS7.BatchLoopAssurance
 import LeanS7.Assurance
 import LeanS7.Correlation
+import LeanS7.SerializationAssurance
 import LeanS7.ResponseDecoderAssurance
 import LeanS7.CanonicalResponseAssurance
 import LeanS7.CanonicalEncodingAssurance
@@ -48,3 +49,5 @@ import LeanS7.DateTime
 import LeanS7.Routing
 import LeanS7.TagValue
 import LeanS7.RequestEncoderAssurance
+import LeanS7.PasswordAssurance
+import LeanS7.BlockListAssurance

@@ -142,21 +142,22 @@ structure BlockEntry where
   language : UInt8
   deriving Repr, BEq, Inhabited
 
+/-- `count` four-byte entries from the cursor on. -/
+def decodeBlockEntriesFrom : Nat → Cursor → Except DecodeError (List BlockEntry × Cursor)
+  | 0, cursor => return ([], cursor)
+  | count + 1, cursor => do
+    let (number, cursor) ← cursor.readUInt16BE
+    let (flags, cursor) ← cursor.readUInt8
+    let (language, cursor) ← cursor.readUInt8
+    let (rest, cursor) ← decodeBlockEntriesFrom count cursor
+    return ({ number, flags, language } :: rest, cursor)
+
 def decodeBlockEntries (payload : ByteArray) : Except DecodeError (Array BlockEntry) := do
   if payload.size % 4 != 0 then
     throw (.invalidField 0 "block-list payload is not aligned to four-byte entries")
-  let mut cursor : Cursor := { data := payload }
-  let mut result := #[]
-  for _ in [0:payload.size / 4] do
-    let (number, next) ← cursor.readUInt16BE
-    cursor := next
-    let (flags, next) ← cursor.readUInt8
-    cursor := next
-    let (language, next) ← cursor.readUInt8
-    cursor := next
-    result := result.push { number, flags, language }
+  let (entries, cursor) ← decodeBlockEntriesFrom (payload.size / 4) { data := payload }
   cursor.finish
-  return result
+  return entries.toArray
 
 structure BlockInfo where
   /-- Outer response field at payload offset 1; not native Snap7's public subtype. -/
