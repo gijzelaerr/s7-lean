@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from _closing import expect_close
 from mixed_operations import minimize
 from multi_batching import _ack, _receive, _request, _send
 
@@ -248,46 +249,13 @@ def _check_request(
 
 
 def _closed(connection: socket.socket) -> None:
-    # Only a clean EOF/reset before any byte, or one complete expected COTP DR,
-    # is cleanup. Partial frames are forbidden traffic, never proof of closure.
-    try:
-        first = connection.recv(1)
-    except ConnectionResetError:
-        return
-    if not first:
-        return
-    expected = b"\x03\0\0\x0b\x06\x80\0\x01\0\x01\0"
-    received = bytearray(first)
-    while len(received) < len(expected):
-        try:
-            chunk = connection.recv(len(expected) - len(received))
-        except ConnectionResetError as error:
-            raise RuntimeError(
-                "boundary terminal failure reset after partial traffic"
-            ) from error
-        if not chunk:
-            raise RuntimeError("boundary terminal failure closed after partial traffic")
-        received.extend(chunk)
-    if received != expected:
-        raise RuntimeError("boundary terminal failure allowed later IO")
-    try:
-        remaining = connection.recv(1)
-    except ConnectionResetError:
-        remaining = b""
-    if remaining:
-        raise RuntimeError("boundary terminal failure sent IO after disconnect")
+    expect_close(connection, "boundary terminal failure allowed later IO")
 
 
 def _check_closed() -> None:
-    expected = b"\x03\0\0\x0b\x06\x80\0\x01\0\x01\0"
-    cases = [(b"", True), (expected, True)]
-    cases += [(expected[:length], False) for length in range(1, len(expected))]
-    cases += [
-        (expected + b"\x03", False),
-        (expected[:-1] + b"\x01", False),
-        (b"\x03\0\0\x0b\x06\x80\0\x02\0\x01\0", False),
-    ]
-    for data, accepted in cases:
+    # A COTP disconnect request is traffic like any other.
+    disconnect = b"\x03\0\0\x0b\x06\x80\0\x01\0\x01\0"
+    for data, accepted in ((b"", True), (b"\x03", False), (disconnect, False)):
         sender, receiver = socket.socketpair()
         with sender, receiver:
             receiver.settimeout(1)
@@ -369,9 +337,7 @@ def _serve(
                         _closed(connection)
                         return
                     offset += count
-        disconnect = _receive(connection)
-        if len(disconnect) != 7 or disconnect[1] != 0x80:
-            raise RuntimeError("boundary plan omitted final disconnect")
+        expect_close(connection, "boundary plan omitted final disconnect")
     except (OSError, RuntimeError, ValueError, IndexError, struct.error) as error:
         errors.append(str(error))
     finally:

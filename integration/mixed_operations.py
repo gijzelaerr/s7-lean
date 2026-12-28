@@ -10,8 +10,9 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+from _closing import expect_close
 from concurrency import _handshake
-from multi_batching import _ack, _receive, _request, _send
+from multi_batching import _ack, _request, _send
 
 
 def minimize(plan: str, fails: Callable[[str], bool], budget: int = 24) -> str:
@@ -106,9 +107,7 @@ def _serve(listener: socket.socket, plan: str, errors: list[str]) -> None:
         connection = _accept(listener)
         for index, op in enumerate(plan):
             if op == "c":
-                disconnect = _receive(connection)
-                if len(disconnect) != 7 or disconnect[1] != 0x80:
-                    raise RuntimeError("mixed reconnect omitted disconnect")
+                expect_close(connection, "mixed reconnect omitted disconnect")
                 connection.close()
                 connection = _accept(listener)
                 continue
@@ -157,28 +156,9 @@ def _serve(listener: socket.socket, plan: str, errors: list[str]) -> None:
                 )
             _send(connection, b"\x02\xf0\x80" + packet)
             if op == "z":
-                try:
-                    frame = _receive(connection)
-                except ConnectionResetError:
-                    # Shutdown of a poisoned session may legally reset TCP.
-                    pass
-                except RuntimeError as error:
-                    if "closed an incomplete frame" not in str(error):
-                        raise
-                else:
-                    # Cleanup may emit COTP DR, but never another S7 request.
-                    if len(frame) != 7 or frame[1] != 0x80:
-                        raise RuntimeError("mixed malformed reply allowed later IO")
-                    try:
-                        unexpected = connection.recv(1)
-                    except ConnectionResetError:
-                        unexpected = b""
-                    if unexpected:
-                        raise RuntimeError("mixed malformed reply allowed IO after DR")
+                expect_close(connection, "mixed malformed reply allowed later IO")
                 return
-        disconnect = _receive(connection)
-        if len(disconnect) != 7 or disconnect[1] != 0x80:
-            raise RuntimeError("mixed plan did not terminate with disconnect")
+        expect_close(connection, "mixed plan did not terminate with disconnect")
     except (OSError, RuntimeError, ValueError, IndexError, struct.error) as error:
         errors.append(str(error))
     finally:

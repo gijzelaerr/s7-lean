@@ -8,9 +8,10 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from _compat import exit_note
 from concurrency import _handshake
-from multi_batching import _receive, _request, _send
+from multi_batching import _request, _send
 
 
 def _serve(listener: socket.socket, digit: int, errors: list[Exception]) -> None:
@@ -53,17 +54,9 @@ def _serve(listener: socket.socket, digit: int, errors: list[Exception]) -> None
                 ">BBHHHH", 0x32, 7, 0, reference, len(parameters), len(data)
             )
             _send(connection, b"\x02\xf0\x80" + header + parameters + data)
-            frame = _receive(connection)
-            if len(frame) < 2 or frame[1] != 0x80:
-                raise RuntimeError(
-                    "clock peer saw a later read after malformed typed reply"
-                )
-            try:
-                extra = connection.recv(1)
-            except ConnectionResetError:
-                extra = b""
-            if extra:
-                raise RuntimeError("closed clock client sent another frame")
+            expect_close(
+                connection, "clock peer saw a later read after malformed typed reply"
+            )
         listener.settimeout(0.15)
         try:
             unexpected, _ = listener.accept()

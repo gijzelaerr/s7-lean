@@ -8,9 +8,10 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from _compat import stdout_ready
 from concurrency import _handshake
-from multi_batching import _ack, _receive, _request, _send
+from multi_batching import _ack, _request, _send
 from transfer_deadlines import _delay
 
 _BARRIERS = {
@@ -62,11 +63,9 @@ def _check(
 
 
 def _disconnect(connection: socket.socket) -> None:
-    frame = _receive(connection)
-    if len(frame) < 2 or frame[1] != 0x80:
-        raise RuntimeError(
-            "compound operation sent unexpected IO instead of disconnect"
-        )
+    expect_close(
+        connection, "compound operation sent unexpected IO instead of disconnect"
+    )
 
 
 def _serve(

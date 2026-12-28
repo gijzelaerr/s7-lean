@@ -9,6 +9,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close, peer_closed
+
 
 def _exact(connection: socket.socket, size: int) -> bytes:
     result = bytearray()
@@ -62,25 +64,23 @@ def _userdata(reference: int, operation: str, index: int, chunk: bytes) -> bytes
     )
 
 
-def _disconnected(frame: bytes) -> None:
-    if len(frame) != 7 or frame[:2] != b"\x06\x80":
-        raise RuntimeError(
-            "deadline client sent another request instead of disconnecting"
-        )
+def _disconnected(connection: socket.socket) -> None:
+    expect_close(
+        connection, "deadline client sent another request instead of disconnecting"
+    )
 
 
-def _decode_next_request(frame: bytes) -> bytes | None:
-    # Expiry can occur after a reply, before the next continuation is sent.
-    # Only a complete DR is an allowed alternative; malformed frames still fail.
-    if len(frame) >= 2 and frame[1] == 0x80:
-        _disconnected(frame)
-        return None
+def _decode_next_request(frame: bytes) -> bytes:
     if len(frame) < 13 or frame[:3] != b"\x02\xf0\x80":
         raise RuntimeError("expected deadline-test S7 request or disconnect")
     return frame[3:]
 
 
 def _next_request(connection: socket.socket) -> bytes | None:
+    # Expiry can occur after a reply, before the next continuation is sent.
+    # Only the end of the connection is an allowed alternative to a request.
+    if peer_closed(connection):
+        return None
     return _decode_next_request(_receive(connection))
 
 
@@ -88,17 +88,7 @@ def _self_test() -> None:
     request = b"\x32\x01" + bytes(8)
     if _decode_next_request(b"\x02\xf0\x80" + request) != request:
         raise AssertionError("deadline peer changed an ordinary request")
-    dr = b"\x06\x80\0\x01\0\x02\0"
-    if _decode_next_request(dr) is not None:
-        raise AssertionError("deadline peer rejected between-exchange disconnect")
-    for frame in (
-        b"",
-        b"\x06\x80",
-        dr[:-1],
-        dr + b"\0",
-        b"\x05" + dr[1:],
-        b"\x02\xf0\x80",
-    ):
+    for frame in (b"", b"\x06\x80\0\x01\0\x02\0", b"\x02\xf0\x80"):
         try:
             _decode_next_request(frame)
         except RuntimeError:
@@ -111,7 +101,7 @@ def _delay(connection: socket.socket, interval: float) -> bool:
     # A refreshed cleanup exchange would be a test failure, not silently ignored.
     readable, _, _ = select.select([connection], [], [], interval)
     if readable:
-        _disconnected(_receive(connection))
+        _disconnected(connection)
         return False
     return True
 
@@ -137,7 +127,7 @@ def _serve(
                 + _ack(reference, bytes([0xF0, 0, 0, 1, 0, 1, 1, 0xE0])),
             )
             if no_request:
-                _disconnected(_receive(connection))
+                _disconnected(connection)
                 return
             if operation == "upload":
                 start = _next_request(connection)
@@ -192,7 +182,7 @@ def _serve(
                     return
                 reference = int.from_bytes(end[4:6], "big")
                 _send(connection, bytes([2, 0xF0, 0x80]) + _ack(reference, b"\x1f"))
-            _disconnected(_receive(connection))
+            _disconnected(connection)
     except (OSError, RuntimeError, struct.error, ValueError, IndexError) as error:
         errors.append(error)
 

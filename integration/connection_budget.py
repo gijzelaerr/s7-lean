@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 
+from _closing import expect_close
 from _compat import exit_note
 from multi_batching import _ack, _receive, _request, _send
 
@@ -31,9 +32,7 @@ def _confirm(connection: socket.socket, cr: bytes) -> None:
 
 
 def _disconnect(connection: socket.socket) -> None:
-    frame = _receive(connection)
-    if len(frame) < 2 or frame[1] != 0x80:
-        raise RuntimeError("successful negotiation did not disconnect")
+    expect_close(connection, "successful negotiation did not disconnect")
 
 
 def _serve(

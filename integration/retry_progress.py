@@ -8,6 +8,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from extended_deadlines import _handshake
 from transfer_deadlines import _ack, _receive, _request, _send
 
@@ -68,7 +69,9 @@ def _serve(listener: socket.socket, mode: str, errors: list[Exception]) -> None:
                             replay,
                             5 if mode == "replay-multi-reject" else 0xFF,
                         )
-                    _receive(replacement)
+                    expect_close(
+                        replacement, "retry client sent more after its last reply"
+                    )
                 return
             if mode.endswith("no-retry"):
                 connection.close()
@@ -82,13 +85,17 @@ def _serve(listener: socket.socket, mode: str, errors: list[Exception]) -> None:
                     raise RuntimeError("expected second chunk at acknowledged boundary")
                 if mode == "multi-reject":
                     _reply(connection, second, 5)
-                    _receive(connection)
+                    expect_close(
+                        connection, "retry client sent more after its last reply"
+                    )
                 elif mode == "scalar-reject":
                     reference = int.from_bytes(second[4:6], "big")
                     packet = bytearray(_ack(reference, b"\x05\x01", b"\xff"))
                     packet[10:12] = b"\x81\x04"
                     _send(connection, b"\x02\xf0\x80" + packet)
-                    _receive(connection)
+                    expect_close(
+                        connection, "retry client sent more after its last reply"
+                    )
                 else:
                     connection.close()
         # Mutations must never be replayed by default, even with retries=1.

@@ -11,9 +11,9 @@ from pathlib import Path
 
 from transfer_deadlines import (
     _ack,
-    _decode_next_request,
     _delay,
     _disconnected,
+    _next_request,
     _receive,
     _request,
     _send,
@@ -39,10 +39,6 @@ def _job(reference: int, function: int) -> bytes:
     return (
         struct.pack(">BBHHHH", 0x32, 1, 0, reference, len(parameters), 0) + parameters
     )
-
-
-def _next_request(connection: socket.socket) -> bytes | None:
-    return _decode_next_request(_receive(connection))
 
 
 def _download(connection: socket.socket, interval: float) -> None:
@@ -93,7 +89,7 @@ def _download(connection: socket.socket, interval: float) -> None:
     _send(
         connection, b"\x02\xf0\x80" + _ack(int.from_bytes(insert[4:6], "big"), b"\x28")
     )
-    _disconnected(_receive(connection))
+    _disconnected(connection)
 
 
 def _memory(connection: socket.socket, operation: str, interval: float) -> None:
@@ -142,7 +138,7 @@ def _memory(connection: socket.socket, operation: str, interval: float) -> None:
         )
     if completed != total:
         raise RuntimeError("memory deadline transfer coverage mismatch")
-    _disconnected(_receive(connection))
+    _disconnected(connection)
 
 
 def _serve(
@@ -167,7 +163,7 @@ def _serve(
             connection = _handshake(listener)
         with connection:
             if zero:
-                _disconnected(_receive(connection))
+                _disconnected(connection)
             elif operation == "download":
                 _download(connection, interval)
             else:

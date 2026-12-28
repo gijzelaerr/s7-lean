@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import sequence_conformance
+from _closing import expect_close
 from block_info_identity import run_block_info_identity
 from boundary_operations import run_boundary_operations
 from clock_assurance import run_clock_assurance
@@ -884,9 +885,7 @@ def serve_reconnect_shrink(listener: socket.socket, errors: list[Exception]) -> 
         with _accept_session(listener, 480) as connection:
             _receive_s7(connection)
         with _accept_session(listener, 240) as connection:
-            disconnect = _receive_tpkt(connection)
-            if len(disconnect) < 2 or disconnect[1] != 0x80:
-                raise RuntimeError("shrinking reconnect was not disconnected")
+            expect_close(connection, "shrinking reconnect was not disconnected")
     except (OSError, RuntimeError, struct.error, ValueError, IndexError) as error:
         errors.append(error)
 
@@ -937,9 +936,7 @@ def serve_reconnect_recovery(listener: socket.socket, errors: list[Exception]) -
                     bytes([0xFF, 4, 0, 32, 0xDE, 0xAD, 0xBE, 0xEF]),
                 ),
             )
-            disconnect = _receive_tpkt(second)
-            if len(disconnect) < 2 or disconnect[1] != 0x80:
-                raise RuntimeError("reconnect-recovery client omitted disconnect")
+            expect_close(second, "reconnect-recovery client omitted disconnect")
     except (OSError, RuntimeError, struct.error, ValueError, IndexError) as error:
         errors.append(error)
 
@@ -1318,9 +1315,7 @@ def serve_reference_wrap(listener: socket.socket, errors: list[Exception]) -> No
                         bytes([0xFF, 4, 0, 8, value]),
                     ),
                 )
-            disconnect = _receive_tpkt(connection)
-            if len(disconnect) < 2 or disconnect[1] != 0x80:
-                raise RuntimeError("reference-wrap client omitted COTP disconnect")
+            expect_close(connection, "reference-wrap client omitted COTP disconnect")
     except (OSError, RuntimeError, struct.error, ValueError, IndexError) as error:
         errors.append(error)
 

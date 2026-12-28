@@ -8,6 +8,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import peer_closed
 from _compat import stdout_ready
 from multi_batching import _ack, _receive, _request, _send
 
@@ -41,11 +42,11 @@ def _serve(
             _handshake(connection)
             while True:
                 stage = "next request"
-                frame = _receive(connection)
-                if len(frame) >= 2 and frame[1] == 0x80:
+                if peer_closed(connection):
                     if active is not None:
                         raise RuntimeError("disconnect interleaved an active transfer")
                     break
+                frame = _receive(connection)
                 if frame[:3] != b"\x02\xf0\x80":
                     raise RuntimeError("unexpected concurrency frame")
                 request = frame[3:]

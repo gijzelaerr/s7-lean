@@ -15,6 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from _closing import expect_close
 from _compat import exit_note, stdout_ready
 from multi_batching import _ack, _receive, _request, _send
 
@@ -233,14 +234,7 @@ def _serve(
                     raise RuntimeError("independent response exceeds negotiated budget")
                 _send(connection, b"\x02\xf0\x80" + reply)
         stage = "FIFO disconnect before late write"
-        if _receive(connection) != b"\x06\x80\0\x01\0\x01\0":
-            raise RuntimeError("queued late write overtook disconnect")
-        try:
-            remaining = connection.recv(1)
-        except ConnectionResetError:
-            remaining = b""
-        if remaining:
-            raise RuntimeError("late write or repeated disconnect sent further traffic")
+        expect_close(connection, "queued late write overtook disconnect")
         connection.close()
         connection = None
         stage = "no session resurrection"

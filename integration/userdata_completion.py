@@ -8,8 +8,9 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from extended_deadlines import _handshake
-from multi_batching import _receive, _request, _send
+from multi_batching import _request, _send
 
 
 def _serve(
@@ -57,11 +58,9 @@ def _serve(
             reference = int.from_bytes(request[4:6], "big")
             packet = struct.pack(">BBHHHH", 0x32, 7, 0, reference, 12, len(data))
             _send(connection, b"\x02\xf0\x80" + packet + parameters + data)
-            frame = _receive(connection)
-            if len(frame) < 2 or frame[1] != 0x80:
-                raise RuntimeError(
-                    "completion peer saw unexpected continuation or write"
-                )
+            expect_close(
+                connection, "completion peer saw unexpected continuation or write"
+            )
         listener.settimeout(0.3)
         try:
             unexpected, _ = listener.accept()
