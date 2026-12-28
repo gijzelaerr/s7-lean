@@ -17,6 +17,7 @@ import LeanS7.Transport
 import LeanS7.Client
 import LeanS7.IOPlanAssurance
 import LeanS7.ExchangeAssurance
+import LeanS7.AreaTransferAssurance
 import LeanS7.BatchLoopAssurance
 import LeanS7.Assurance
 import LeanS7.Correlation
