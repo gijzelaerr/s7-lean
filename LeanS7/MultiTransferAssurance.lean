@@ -18,7 +18,7 @@ can answer anything, fail at any moment, and change the PDU length between reque
 
 namespace LeanS7.Exchange
 
-theorem Served.more {service : Service α} {maxStale few many : Nat} {value : α} {log log' : List Event}
+theorem Served.more {service : Service α ρ} {maxStale few many : Nat} {value : α} {log log' : List Event}
     (le : few ≤ many) (h : Served service maxStale few value log log') :
     Served service maxStale many value log log' := by
   obtain ⟨reference, bytes, response, k, request, some, count, tail⟩ := h
@@ -345,7 +345,7 @@ structure QuietManyNotes (notes : ManyNotes TraceM) : Prop where
   replaying : Quiet notes.replaying
   acknowledged : ∀ results, Quiet (notes.acknowledged results)
 
-theorem Served.sent {service : Service α} {maxStale times : Nat} {value : α} {log log' : List Event}
+theorem Served.sent {service : Service α ρ} {maxStale times : Nat} {value : α} {log log' : List Event}
     (h : Served service maxStale times value log log') :
     ∃ frames, Tried service times frames ∧ frames ≠ [] ∧ sends log' = sends log ++ frames := by
   obtain ⟨reference, bytes, _, k, request, some, few, sent, _⟩ := h

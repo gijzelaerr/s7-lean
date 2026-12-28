@@ -8,9 +8,8 @@ import LeanS7.IOPlan
 import LeanS7.Exchange
 import LeanS7.AreaTransfer
 import LeanS7.MultiTransfer
+import LeanS7.ServiceTransfer
 import LeanS7.Download
-import LeanS7.Upload
-import LeanS7.UserDataAssembly
 import LeanS7.Lifecycle
 import LeanS7.Correlation
 import LeanS7.RetryPolicy
@@ -224,10 +223,6 @@ private def Client.serialized (client : Client) (operation : IO α) : IO α := d
   | .ok value => return value
   | .error error => throw error
 
-private def Client.exchange (client : Client) (reference : UInt16)
-    (request : ByteArray) : IO S7.Response :=
-  client.serialized <| client.exchangeWithRetries reference request client.config.reconnectRetries
-
 /-- Exchange an already encoded S7 PDU. The caller supplies the PDU reference
     embedded in `request`; the response is returned without service decoding. -/
 def Client.rawExchange (client : Client) (reference : UInt16) (request : ByteArray) : IO ByteArray := do
@@ -240,63 +235,31 @@ def Client.rawExchange (client : Client) (reference : UInt16) (request : ByteArr
       s!"raw request embeds PDU reference {embeddedReference}, caller supplied {reference}"
   client.serialized <| client.exchangeBytesWithRetries reference request client.config.reconnectRetries
 
-private def Client.exchangeUserData (client : Client) (reference : UInt16) (group subfunction : UInt8)
-    (request : ByteArray) (safety : RetrySafety := .potentiallyMutating) : IO S7.UserDataResponse :=
+/-- The client during one transfer. -/
+private def Client.session (client : Client) (deadline : Option Nat) :
+    Exchange.Session IO Transport.Connection where
+  toLink := client.link deadline
+  freshReference := client.freshReference
+  pduLength := client.negotiatedPduLength
+  maxStale := client.config.maxStaleResponses
+  allowMutatingRetries := client.config.allowPotentiallyMutatingRetries
+
+/-- Run one service while no other operation does. Reply values are decoded before the gate
+    is released: a malformed reply must poison the session before a queued request can begin.
+    `Exchange.run_ok` and `Exchange.run_sends` prove what it sends and returns. -/
+private def Client.service (client : Client) (service : Exchange.Service α ρ) : IO α :=
   client.serialized do
-    try
-      let response ← client.exchangeBytesWithRetries reference request client.config.reconnectRetries false none safety
-      let decoded ← decodeOrThrow <| S7.decodeUserDataResponse reference group subfunction response
-      discard <| decodeOrThrow <| S7.requireCompleteUserData decoded
-      return decoded
+    try Exchange.run (client.session none) service client.config.reconnectRetries
     catch error =>
       if classifyClientError error != .invalidInput && classifyClientError error != .plcRejected then
         client.closeCurrent
       throw error
 
-/-- Decode service payloads before releasing the operation gate: malformed typed
-    replies must poison the session before a queued request can begin. -/
-private def Client.readUserDataValue (client : Client) (reference : UInt16)
-    (group subfunction : UInt8) (request : ByteArray)
-    (decode : ByteArray → Except DecodeError α) : IO α :=
-  client.serialized do
-    try
-      let raw ← client.exchangeBytesWithRetries reference request client.config.reconnectRetries false none .readOnly
-      let response ← decodeOrThrow <| S7.decodeUserDataResponse reference group subfunction raw
-      let payload ← decodeOrThrow <| S7.requireCompleteUserData response
-      decodeOrThrow <| decode payload
-    catch error =>
-      if classifyClientError error != .invalidInput && classifyClientError error != .plcRejected then
-        client.closeCurrent
-      throw error
-
-private def Client.readSzlFragments (client : Client) (id index : UInt16)
-    (state : UserDataAssembly.State (16 * 1024 * 1024) 256) (sequence : UInt8)
-    (deadline : Option Nat) (dataUnitReference : Option UInt8) : IO ByteArray := do
-  let reference ← client.freshReference
-  let request ← if state.count == 0 then
-    inputOrThrow <| S7.encodeReadSzl reference id index
-  else
-    inputOrThrow <| S7.encodeReadSzlContinuation reference sequence
-  let raw ← client.exchangeBytesWithRetries reference request
-    (if state.count == 0 then client.config.reconnectRetries else 0) false deadline .readOnly
-  let response ← decodeOrThrow <| S7.decodeUserDataResponse reference S7.szlGroup
-    S7.readSzlSubfunction raw
-  let fragmentReference ← decodeOrThrow <| S7.correlateUserDataFragment dataUnitReference response
-  let nextPayload ← if state.count == 0 then
-    let (actualId, actualIndex, firstPayload) ← orThrow <| S7.decodeSzlFirst response
-    if actualId != id || actualIndex != index then
-      throw <| ClientError.protocol s!"PLC returned SZL {actualId}/{actualIndex}, expected {id}/{index}"
-    pure firstPayload
-  else
-    pure response.payload
-  let step ← orThrow <| UserDataAssembly.accept state nextPayload response.hasMoreData
-  if response.hasMoreData then
-    have : 256 - step.after.count < 256 - state.count := by
-      have := step.count; have := step.after.countBounded; omega
-    client.readSzlFragments id index step.after response.sequence deadline (some fragmentReference)
-  else
-    return step.after.data
-termination_by 256 - state.count
+/-- `Exchange.gather` within the client's bounds of 16 MiB and 256 fragments;
+    `Exchange.gather_ok` proves where its bytes come from. -/
+private def Client.gather (client : Client) (service : Exchange.Fragmented) (deadline : Option Nat) : IO ByteArray :=
+  Exchange.gather (client.session deadline) service client.config.reconnectRetries
+    (UserDataAssembly.empty (16 * 1024 * 1024) 256) 0 none
 
 private def Client.readSzlValue (client : Client) (id index : UInt16)
     (decode : S7.Szl → IO α) : IO α :=
@@ -304,7 +267,7 @@ private def Client.readSzlValue (client : Client) (id index : UInt16)
     let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
     try
       let szl ← orThrow <| S7.decodeSzl id index
-        (← client.readSzlFragments id index (UserDataAssembly.empty _ _) 0 deadline none)
+        (← client.gather (Exchange.szlService id index) deadline)
       decode szl
     catch error =>
       client.closeCurrent
@@ -346,29 +309,22 @@ def Client.readDiagnosticBuffer (client : Client) : IO (List Diagnostic.Entry) :
 def Client.getCpuState (client : Client) : IO S7.CpuState := do
   client.readSzlValue 0x0424 0 fun szl => orThrow <| S7.parseCpuState szl
 
-def Client.getPlcDateTime (client : Client) : IO S7.PlcDateTime := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeReadClock reference
-  client.readUserDataValue reference S7.clockGroup S7.readClockSubfunction request S7.decodePlcDateTime
+def Client.getPlcDateTime (client : Client) : IO S7.PlcDateTime :=
+  client.service <| Exchange.userDataValueService S7.clockGroup S7.readClockSubfunction S7.encodeReadClock
+    .readOnly S7.decodePlcDateTime
+
+/-- Run a USER_DATA service that changes something and returns nothing. -/
+private def Client.setUserData (client : Client) (group subfunction : UInt8)
+    (request : UInt16 → Except S7.EncodeError ByteArray) : IO Unit :=
+  client.service <| Exchange.userDataValueService group subfunction request .potentiallyMutating fun _ => .ok ()
 
 def Client.setPlcDateTime (client : Client) (value : S7.PlcDateTime) : IO Unit := do
-  let reference ← client.freshReference
   let payload ← inputOrThrow <| S7.encodePlcDateTime value
-  let request ← inputOrThrow <| S7.encodeSetClock reference payload
-  discard <| client.exchangeUserData reference S7.clockGroup S7.setClockSubfunction request
+  client.setUserData S7.clockGroup S7.setClockSubfunction fun reference => S7.encodeSetClock reference payload
 
 private def Client.plcControl (client : Client) (function : UInt8)
-    (encode : UInt16 → Except S7.EncodeError ByteArray) : IO Unit := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| encode reference
-  client.serialized do
-    try
-      let response ← client.exchangeWithRetries reference request client.config.reconnectRetries
-      decodeOrThrow <| S7.decodePlcControl reference function response
-    catch error =>
-      if classifyClientError error != .invalidInput && classifyClientError error != .plcRejected then
-        client.closeCurrent
-      throw error
+    (request : UInt16 → Except S7.EncodeError ByteArray) : IO Unit :=
+  client.service <| Exchange.controlService function request
 
 def Client.plcHotStart (client : Client) : IO Unit :=
   client.plcControl S7.startFunction S7.encodePlcHotStart
@@ -380,49 +336,23 @@ def Client.plcStop (client : Client) : IO Unit :=
   client.plcControl S7.stopFunction S7.encodePlcStop
 
 def Client.setSessionPassword (client : Client) (password : String) : IO Unit := do
-  let reference ← client.freshReference
   let encoded ← inputOrThrow <| S7.encodePassword password
-  let request ← inputOrThrow <| S7.encodeSetPassword reference encoded
-  discard <| client.exchangeUserData reference S7.securityGroup S7.enterPasswordSubfunction request
+  client.setUserData S7.securityGroup S7.enterPasswordSubfunction fun reference =>
+    S7.encodeSetPassword reference encoded
 
-def Client.clearSessionPassword (client : Client) : IO Unit := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeClearPassword reference
-  discard <| client.exchangeUserData reference S7.securityGroup S7.clearPasswordSubfunction request
+def Client.clearSessionPassword (client : Client) : IO Unit :=
+  client.setUserData S7.securityGroup S7.clearPasswordSubfunction S7.encodeClearPassword
 
-private def Client.userDataFragments (client : Client) (group subfunction : UInt8)
-    (firstRequest : UInt16 → Except S7.EncodeError ByteArray)
-    (state : UserDataAssembly.State (16 * 1024 * 1024) 256)
-    (sequence : UInt8) (deadline : Option Nat) (dataUnitReference : Option UInt8) : IO ByteArray := do
-  let reference ← client.freshReference
-  let request ← if state.count == 0 then inputOrThrow <| firstRequest reference
-    else inputOrThrow <| S7.encodeUserDataContinuation reference group subfunction sequence
-  let raw ← client.exchangeBytesWithRetries reference request
-    (if state.count == 0 then client.config.reconnectRetries else 0) false deadline .readOnly
-  let response ← decodeOrThrow <| S7.decodeUserDataResponse reference group subfunction raw
-  let fragmentReference ← decodeOrThrow <| S7.correlateUserDataFragment dataUnitReference response
-  let step ← orThrow <| UserDataAssembly.accept state response.payload response.hasMoreData
-  if response.hasMoreData then
-    have : 256 - step.after.count < 256 - state.count := by
-      have := step.count; have := step.after.countBounded; omega
-    client.userDataFragments group subfunction firstRequest step.after response.sequence deadline
-      (some fragmentReference)
-  else return step.after.data
-termination_by 256 - state.count
-
-def Client.listBlocks (client : Client) : IO S7.BlockCounts := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeListBlocks reference
-  client.readUserDataValue reference S7.blocksInfoGroup S7.listBlocksSubfunction request S7.decodeBlockCounts
+def Client.listBlocks (client : Client) : IO S7.BlockCounts :=
+  client.service <| Exchange.userDataValueService S7.blocksInfoGroup S7.listBlocksSubfunction S7.encodeListBlocks
+    .readOnly S7.decodeBlockCounts
 
 def Client.listBlocksOfType (client : Client) (blockType : S7.BlockType) :
     IO (Array S7.BlockEntry) :=
   client.serialized do
     let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
     try
-      let payload ← client.userDataFragments S7.blocksInfoGroup S7.listBlocksOfTypeSubfunction
-        (fun reference => S7.encodeListBlocksOfType reference blockType)
-        (UserDataAssembly.empty _ _) 0 deadline none
+      let payload ← client.gather (Exchange.blockListService blockType) deadline
       orThrow <| S7.decodeBlockEntries payload
     catch error =>
       client.closeCurrent
@@ -433,57 +363,22 @@ def Client.listBlocksOfType (client : Client) (blockType : S7.BlockType) :
 def Client.getBlockInfo (client : Client) (blockType : S7.BlockType) (number : Nat) :
     IO S7.BlockInfo := do
   inputOrThrow <| S7.validateBlockInfoNumber number
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeGetBlockInfo reference blockType number
-  client.readUserDataValue reference S7.blocksInfoGroup S7.blockInfoSubfunction request fun payload => do
-    let info ← S7.decodeBlockInfo payload
-    S7.correlateBlockInfo number info
+  client.service <| Exchange.userDataValueService S7.blocksInfoGroup S7.blockInfoSubfunction
+    (fun reference => S7.encodeGetBlockInfo reference blockType number) .readOnly fun payload => do
+      let info ← S7.decodeBlockInfo payload
+      S7.correlateBlockInfo number info
 
 private def uploadSafetyLimit : Nat := 64 * 1024 * 1024
 
-private def Client.uploadFragments (client : Client) (uploadId : UInt8)
-    (fragmentNumber : Nat) (state : Upload.State uploadSafetyLimit) (deadline : Option Nat) :
-    IO (Upload.State uploadSafetyLimit) := do
-  if hlimit : fragmentNumber >= 65536 then
-    throw <| ClientError.protocol "block upload exceeded the 65536-fragment safety limit"
-  else
-    let reference ← client.freshReference
-    let request ← inputOrThrow <| S7.encodeUpload reference uploadId
-    let response ← client.exchangeWithRetries reference request 0 false deadline
-    let fragment ← decodeOrThrow <| S7.decodeUploadFragment reference response
-    let accepted ← decodeOrThrow <| Upload.accept state fragment
-    if fragment.isLast then return accepted.after
-    have : 65536 - (fragmentNumber + 1) < 65536 - fragmentNumber := by omega
-    client.uploadFragments uploadId (fragmentNumber + 1) accepted.after deadline
-termination_by 65536 - fragmentNumber
-
+/-- `Exchange.upload` on the client's connection; `Exchange.upload_ok` proves that its bytes
+    are the fragments the PLC sent, in order. -/
 private def Client.uploadBlockValue (client : Client) (blockType : S7.BlockType)
     (number : Nat) (decode : ByteArray → IO α) : IO α :=
   client.serialized do
     try
       let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
-      let startReference ← client.freshReference
-      let startRequest ← inputOrThrow <| S7.encodeStartUpload startReference blockType number
-      let startResponse ← client.exchangeWithRetries startReference startRequest
-        client.config.reconnectRetries false deadline
-      let upload ← decodeOrThrow <| S7.decodeStartUpload startReference startResponse
-      let transferred ← try
-        let ready ← decodeOrThrow <| Upload.start uploadSafetyLimit upload.loadSize
-        client.uploadFragments upload.uploadId 0 ready deadline
-      catch error =>
-          let endReference ← client.freshReference
-          try
-            let endRequest ← inputOrThrow <| S7.encodeEndUpload endReference upload.uploadId
-            let endResponse ← client.exchangeWithRetries endReference endRequest 0 false deadline
-            decodeOrThrow <| S7.decodeEndUpload endReference endResponse
-          catch _ => pure ()
-          throw error
-      let endReference ← client.freshReference
-      let endRequest ← inputOrThrow <| S7.encodeEndUpload endReference upload.uploadId
-      let endResponse ← client.exchangeWithRetries endReference endRequest 0 false deadline
-      decodeOrThrow <| S7.decodeEndUpload endReference endResponse
-      let completed ← decodeOrThrow <| Upload.finish transferred
-      decode completed.assembly.data
+      decode (← Exchange.upload (client.session deadline) blockType number client.config.reconnectRetries
+        uploadSafetyLimit)
     catch error =>
       client.closeCurrent
       throw error
@@ -597,15 +492,6 @@ def Client.readProcessImagePartitions (client : Client) (ob : Option UInt16 := n
     | none => ((0x0025 : UInt16), (0 : UInt16))
     | some ob => (0x0225, ob)
   client.readSzlValue szlId index fun szl => orThrow <| S7.decodeProcessImagePartitions szl
-
-/-- The client during one transfer. -/
-private def Client.session (client : Client) (deadline : Option Nat) :
-    Exchange.Session IO Transport.Connection where
-  toLink := client.link deadline
-  freshReference := client.freshReference
-  pduLength := client.negotiatedPduLength
-  maxStale := client.config.maxStaleResponses
-  allowMutatingRetries := client.config.allowPotentiallyMutatingRetries
 
 /-- `Exchange.readArea` on the client's connection; `Exchange.readArea_ok` proves that its
     bytes are those of the replies to its planned requests. -/

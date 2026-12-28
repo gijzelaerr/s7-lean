@@ -51,23 +51,23 @@ theorem mapError_ok {f : ε → ε'} {result : Except ε α} {value : α}
   | error error => cases h
 
 /-- How often a service's request may be sent. -/
-def maxSends (service : Service α) (allow : Bool) (retries : Nat) : Nat :=
+def maxSends (service : Service α ρ) (allow : Bool) (retries : Nat) : Nat :=
   (if retryPermitted service.safety allow then retries else 0) + 1
 
 /-- A service ran: its request was sent, at most `times` times, and `value` is what its
     reply means. The reply answered that request (`Answered`). -/
-def Served (service : Service α) (maxStale times : Nat) (value : α) (log log' : List Event) : Prop :=
-  ∃ (reference : UInt16) (bytes : ByteArray) (response : S7.Response) (k : Nat),
+def Served (service : Service α ρ) (maxStale times : Nat) (value : α) (log log' : List Event) : Prop :=
+  ∃ (reference : UInt16) (bytes : ByteArray) (response : ρ) (k : Nat),
     service.request reference = .ok bytes ∧ 1 ≤ k ∧ k ≤ times ∧
     sends log' = sends log ++ List.replicate k bytes ∧
     service.reply reference response = .ok value ∧
     ∃ (events : List Event) (stale : List ByteArray) (raw : ByteArray),
       log' = log ++ events ++ [.sent bytes] ++ stale.map .received ++ [.received raw] ∧
       stale.length ≤ maxStale ∧ (∀ other ∈ stale, Stale reference other) ∧
-      S7.decodePduReference raw = .ok reference ∧ S7.decodeResponse raw = .ok response
+      S7.decodePduReference raw = .ok reference ∧ service.interpret raw = .ok response
 
 /-- `frames` is what one run of a service sent: nothing, or its request `times` times at most. -/
-def Tried (service : Service α) (times : Nat) (frames : List ByteArray) : Prop :=
+def Tried (service : Service α ρ) (times : Nat) (frames : List ByteArray) : Prop :=
   frames = [] ∨ ∃ reference bytes k, service.request reference = .ok bytes ∧ k ≤ times ∧
     frames = List.replicate k bytes
 
@@ -103,7 +103,7 @@ theorem Checks.orInvalid (result : Except S7.EncodeError α) :
   fun t => ⟨(Checks.orThrow _ t).1, fun a t' h => mapError_ok ((Checks.orThrow _ t).2 a t' h)⟩
 
 section Call
-variable {around : SessionSurroundings} {service : Service α} {beforeSend onReplay : TraceM Unit}
+variable {around : SessionSurroundings} {service : Service α ρ} {beforeSend onReplay : TraceM Unit}
 
 theorem prepareCall_checks : Checks (prepareCall (recordingSession around) service)
     fun made => service.request made.1 = .ok made.2 := by
@@ -141,19 +141,19 @@ theorem call_run (before : Quiet beforeSend) (replay : Quiet onReplay) (retries 
     simp only
     rw [bind_run]
     obtain ⟨⟨k, few, sent⟩, outcome⟩ := exchange_run (around := around.toSurroundings)
-      (request := serviceRequest (recordingSession around) made.1 made.2 beforeSend onReplay)
+      (request := serviceRequest (recordingSession around) service made.1 made.2 beforeSend onReplay)
       before replay service.safety around.allow retries false t₁
     rw [same] at sent outcome
     have tried : Tried service (maxSends service around.allow retries) (List.replicate k made.2) :=
       .inr ⟨made.1, made.2, k, request, few, rfl⟩
     change sends (after (exchange (recordingSession around).toLink
-      (serviceRequest (recordingSession around) made.1 made.2 beforeSend onReplay) service.safety
+      (serviceRequest (recordingSession around) service made.1 made.2 beforeSend onReplay) service.safety
       (recordingSession around).allowMutatingRetries retries false t₁)).log = _ at sent
     change Outcome _ _ (exchange (recordingSession around).toLink
-      (serviceRequest (recordingSession around) made.1 made.2 beforeSend onReplay) service.safety
+      (serviceRequest (recordingSession around) service made.1 made.2 beforeSend onReplay) service.safety
       (recordingSession around).allowMutatingRetries retries false t₁) at outcome
     cases he : exchange (recordingSession around).toLink
-        (serviceRequest (recordingSession around) made.1 made.2 beforeSend onReplay) service.safety
+        (serviceRequest (recordingSession around) service made.1 made.2 beforeSend onReplay) service.safety
         (recordingSession around).allowMutatingRetries retries false t₁ with
     | error error t₂ => rw [he] at sent; exact ⟨⟨_, tried, sent⟩, fun _ _ h => by cases h⟩
     | ok response t₂ =>
@@ -300,7 +300,7 @@ theorem maxSends_write (range : S7.MemoryRange) (bytes : ByteArray) (allow : Boo
   · exact Nat.le_refl _
   · exact Nat.succ_le_succ within
 
-theorem Tried.more {service : Service α} {few many : Nat} {frames : List ByteArray} (le : few ≤ many)
+theorem Tried.more {service : Service α ρ} {few many : Nat} {frames : List ByteArray} (le : few ≤ many)
     (h : Tried service few frames) : Tried service many frames :=
   h.imp id fun ⟨reference, bytes, k, request, count, same⟩ => ⟨reference, bytes, k, request, Nat.le_trans count le, same⟩
 

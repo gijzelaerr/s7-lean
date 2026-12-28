@@ -13,12 +13,14 @@ namespace LeanS7.Exchange
 /-- Read all `ranges` in one request; each item has its own result. -/
 def readManyService (ranges : Array S7.MemoryRange) : Service (Array S7.ReadItemResult) where
   request reference := S7.encodeAreaReadMany reference ranges
+  interpret := S7.decodeResponse
   reply reference := S7.decodeAreaReadMany reference ranges
   safety := .readOnly
 
 /-- Write all `items` in one request; each item has its own result. -/
 def writeManyService (items : Array S7.WriteItem) : Service (Array S7.WriteItemResult) where
   request reference := S7.encodeAreaWriteMany reference items
+  interpret := S7.decodeResponse
   reply reference := S7.decodeAreaWriteMany reference items.size
   safety := .potentiallyMutating
 

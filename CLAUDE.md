@@ -43,6 +43,10 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   run it.
 - `LeanS7/MultiTransferAssurance.lean`: proofs that every result is that item's in an accepted reply, and that a write
   sends only its items, in order, each request once.
+- `LeanS7/ServiceTransfer.lean`: PLC control, USER_DATA services, SZL and block lists in fragments, and block uploads
+  over the exchange; the client's operations run them.
+- `LeanS7/ServiceTransferAssurance.lean`: proofs that each returns what replies to its own requests hold, and that a
+  service that may change something is sent at most once.
 - `LeanS7/BatchLoopAssurance.lean`: the batching loop with the client's planners fits every batch in the negotiated PDU.
 - `LeanS7/BatchEncoderAssurance.lean`: actual multi-item encoder sizes and planner correspondence.
 - `LeanS7/RetryPolicy.lean`: conservative operation-aware replay policy.
