@@ -18,10 +18,13 @@ structure Session (m : Type → Type) (κ : Type) extends Link m κ where
   /-- Whether the caller accepted that a request that may change something is sent again. -/
   allowMutatingRetries : Bool
 
-/-- One service of the PLC: its request for a PDU reference, and what the reply means. -/
-structure Service (α : Type) where
+/-- One service of the PLC: its request for a PDU reference, and what the reply means. `ρ` is
+    the reply as the exchange checks it before it takes it. -/
+structure Service (α : Type) (ρ : Type := S7.Response) where
   request : UInt16 → Except S7.EncodeError ByteArray
-  reply : UInt16 → S7.Response → Except DecodeError α
+  /-- An error drops the connection. -/
+  interpret : ByteArray → Except DecodeError ρ
+  reply : UInt16 → ρ → Except DecodeError α
   safety : RetrySafety
   /-- The bytes the reply takes at least; checked before anything is sent. -/
   replySize : Nat := 0
@@ -30,6 +33,7 @@ structure Service (α : Type) where
 def readService (range : S7.MemoryRange) :
     Service { data : ByteArray // data.size = range.count * range.area.elementSize } where
   request reference := S7.encodeAreaRead reference range
+  interpret := S7.decodeResponse
   reply reference response :=
     match h : S7.decodeAreaRead reference range.area (range.count * range.area.elementSize) response with
     | .error error => .error error
@@ -40,6 +44,7 @@ def readService (range : S7.MemoryRange) :
 /-- Write `payload` to `range` in one request. -/
 def writeService (range : S7.MemoryRange) (payload : ByteArray) : Service Unit where
   request reference := S7.encodeAreaWrite reference range payload
+  interpret := S7.decodeResponse
   reply := S7.decodeDbWrite
   safety := .potentiallyMutating
 
@@ -50,14 +55,14 @@ structure WriteNotes (m : Type → Type) where
   acknowledged : m Unit
 
 section
-variable {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] {κ α : Type}
+variable {m : Type → Type} [Monad m] [MonadExceptOf IO.Error m] {κ α ρ : Type}
 
 /-- A checked input, or the error of an invalid one. -/
 def orInvalid (result : Except S7.EncodeError α) : m α :=
   orThrow (result.mapError fun error => ClientError.invalidInput (reprStr error))
 
 /-- A fresh reference and the service's request for it, when it fits the PDU length. -/
-def prepareCall (session : Session m κ) (service : Service α) : m (UInt16 × ByteArray) := do
+def prepareCall (session : Session m κ) (service : Service α ρ) : m (UInt16 × ByteArray) := do
   let reference ← session.freshReference
   let request ← orInvalid (service.request reference)
   let pduLength ← session.pduLength
@@ -70,20 +75,20 @@ def prepareCall (session : Session m κ) (service : Service α) : m (UInt16 × B
     pure (reference, request)
 
 /-- The exchange of a service's request. -/
-def serviceRequest (session : Session m κ) (reference : UInt16) (bytes : ByteArray)
-    (beforeSend onReplay : m Unit) : Request m S7.Response where
+def serviceRequest (session : Session m κ) (service : Service α ρ) (reference : UInt16) (bytes : ByteArray)
+    (beforeSend onReplay : m Unit) : Request m ρ where
   reference
   bytes
   maxStale := session.maxStale
-  interpret raw := (S7.decodeResponse raw).mapError fun error => ClientError.protocol (reprStr error)
+  interpret raw := (service.interpret raw).mapError fun error => ClientError.protocol (reprStr error)
   beforeSend
   onReplay
 
 /-- Run one service: its request and what its reply means. -/
-def call (session : Session m κ) (service : Service α) (retries : Nat)
+def call (session : Session m κ) (service : Service α ρ) (retries : Nat)
     (beforeSend onReplay : m Unit) : m α := do
   let (reference, request) ← prepareCall session service
-  let response ← exchange session.toLink (serviceRequest session reference request beforeSend onReplay)
+  let response ← exchange session.toLink (serviceRequest session service reference request beforeSend onReplay)
     service.safety session.allowMutatingRetries retries false
   orThrow ((service.reply reference response).mapError replyError)
 

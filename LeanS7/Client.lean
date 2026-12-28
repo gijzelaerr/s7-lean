@@ -7,9 +7,8 @@ import LeanS7.MultiValidation
 import LeanS7.IOPlan
 import LeanS7.Exchange
 import LeanS7.AreaTransfer
-import LeanS7.Download
-import LeanS7.Upload
-import LeanS7.UserDataAssembly
+import LeanS7.MultiTransfer
+import LeanS7.DownloadTransfer
 import LeanS7.Lifecycle
 import LeanS7.Correlation
 import LeanS7.RetryPolicy
@@ -185,18 +184,7 @@ private def Client.link (client : Client) (transferDeadline : Option Nat) :
   close := client.closeCurrent
   reconnect := client.reconnect
 
-/-- `Exchange.exchange` on the client's connection; `ExchangeAssurance` proves what it sends
-    and which reply it returns. -/
-private def Client.exchangeWithRetries (client : Client) (reference : UInt16)
-    (request : ByteArray) (remainingRetries : Nat) (reconnectFirst : Bool := false)
-    (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating)
-    (onReplay : IO Unit := pure ()) (beforeSend : IO Unit := pure ()) : IO S7.Response :=
-  Exchange.exchange (client.link transferDeadline) {
-    reference, bytes := request, maxStale := client.config.maxStaleResponses, beforeSend, onReplay
-    interpret := fun raw => (S7.decodeResponse raw).mapError fun error => ClientError.protocol (reprStr error)
-  } safety client.config.allowPotentiallyMutatingRetries remainingRetries reconnectFirst
-
-/-- `exchangeWithRetries`, returning the reply's bytes undecoded. -/
+/-- `Exchange.exchange` on the client's connection, returning the reply's bytes undecoded. -/
 private def Client.exchangeBytesWithRetries (client : Client) (reference : UInt16)
     (request : ByteArray) (remainingRetries : Nat) (reconnectFirst : Bool := false)
     (transferDeadline : Option Nat := none) (safety : RetrySafety := .potentiallyMutating) : IO ByteArray :=
@@ -223,10 +211,6 @@ private def Client.serialized (client : Client) (operation : IO α) : IO α := d
   | .ok value => return value
   | .error error => throw error
 
-private def Client.exchange (client : Client) (reference : UInt16)
-    (request : ByteArray) : IO S7.Response :=
-  client.serialized <| client.exchangeWithRetries reference request client.config.reconnectRetries
-
 /-- Exchange an already encoded S7 PDU. The caller supplies the PDU reference
     embedded in `request`; the response is returned without service decoding. -/
 def Client.rawExchange (client : Client) (reference : UInt16) (request : ByteArray) : IO ByteArray := do
@@ -239,63 +223,31 @@ def Client.rawExchange (client : Client) (reference : UInt16) (request : ByteArr
       s!"raw request embeds PDU reference {embeddedReference}, caller supplied {reference}"
   client.serialized <| client.exchangeBytesWithRetries reference request client.config.reconnectRetries
 
-private def Client.exchangeUserData (client : Client) (reference : UInt16) (group subfunction : UInt8)
-    (request : ByteArray) (safety : RetrySafety := .potentiallyMutating) : IO S7.UserDataResponse :=
+/-- The client during one transfer. -/
+private def Client.session (client : Client) (deadline : Option Nat) :
+    Exchange.Session IO Transport.Connection where
+  toLink := client.link deadline
+  freshReference := client.freshReference
+  pduLength := client.negotiatedPduLength
+  maxStale := client.config.maxStaleResponses
+  allowMutatingRetries := client.config.allowPotentiallyMutatingRetries
+
+/-- Run one service while no other operation does. Reply values are decoded before the gate
+    is released: a malformed reply must poison the session before a queued request can begin.
+    `Exchange.run_ok` and `Exchange.run_sends` prove what it sends and returns. -/
+private def Client.service (client : Client) (service : Exchange.Service α ρ) : IO α :=
   client.serialized do
-    try
-      let response ← client.exchangeBytesWithRetries reference request client.config.reconnectRetries false none safety
-      let decoded ← decodeOrThrow <| S7.decodeUserDataResponse reference group subfunction response
-      discard <| decodeOrThrow <| S7.requireCompleteUserData decoded
-      return decoded
+    try Exchange.run (client.session none) service client.config.reconnectRetries
     catch error =>
       if classifyClientError error != .invalidInput && classifyClientError error != .plcRejected then
         client.closeCurrent
       throw error
 
-/-- Decode service payloads before releasing the operation gate: malformed typed
-    replies must poison the session before a queued request can begin. -/
-private def Client.readUserDataValue (client : Client) (reference : UInt16)
-    (group subfunction : UInt8) (request : ByteArray)
-    (decode : ByteArray → Except DecodeError α) : IO α :=
-  client.serialized do
-    try
-      let raw ← client.exchangeBytesWithRetries reference request client.config.reconnectRetries false none .readOnly
-      let response ← decodeOrThrow <| S7.decodeUserDataResponse reference group subfunction raw
-      let payload ← decodeOrThrow <| S7.requireCompleteUserData response
-      decodeOrThrow <| decode payload
-    catch error =>
-      if classifyClientError error != .invalidInput && classifyClientError error != .plcRejected then
-        client.closeCurrent
-      throw error
-
-private def Client.readSzlFragments (client : Client) (id index : UInt16)
-    (state : UserDataAssembly.State (16 * 1024 * 1024) 256) (sequence : UInt8)
-    (deadline : Option Nat) (dataUnitReference : Option UInt8) : IO ByteArray := do
-  let reference ← client.freshReference
-  let request ← if state.count == 0 then
-    inputOrThrow <| S7.encodeReadSzl reference id index
-  else
-    inputOrThrow <| S7.encodeReadSzlContinuation reference sequence
-  let raw ← client.exchangeBytesWithRetries reference request
-    (if state.count == 0 then client.config.reconnectRetries else 0) false deadline .readOnly
-  let response ← decodeOrThrow <| S7.decodeUserDataResponse reference S7.szlGroup
-    S7.readSzlSubfunction raw
-  let fragmentReference ← decodeOrThrow <| S7.correlateUserDataFragment dataUnitReference response
-  let nextPayload ← if state.count == 0 then
-    let (actualId, actualIndex, firstPayload) ← orThrow <| S7.decodeSzlFirst response
-    if actualId != id || actualIndex != index then
-      throw <| ClientError.protocol s!"PLC returned SZL {actualId}/{actualIndex}, expected {id}/{index}"
-    pure firstPayload
-  else
-    pure response.payload
-  let step ← orThrow <| UserDataAssembly.accept state nextPayload response.hasMoreData
-  if response.hasMoreData then
-    have : 256 - step.after.count < 256 - state.count := by
-      have := step.count; have := step.after.countBounded; omega
-    client.readSzlFragments id index step.after response.sequence deadline (some fragmentReference)
-  else
-    return step.after.data
-termination_by 256 - state.count
+/-- `Exchange.gather` within the client's bounds of 16 MiB and 256 fragments;
+    `Exchange.gather_ok` proves where its bytes come from. -/
+private def Client.gather (client : Client) (service : Exchange.Fragmented) (deadline : Option Nat) : IO ByteArray :=
+  Exchange.gather (client.session deadline) service client.config.reconnectRetries
+    (UserDataAssembly.empty (16 * 1024 * 1024) 256) 0 none
 
 private def Client.readSzlValue (client : Client) (id index : UInt16)
     (decode : S7.Szl → IO α) : IO α :=
@@ -303,7 +255,7 @@ private def Client.readSzlValue (client : Client) (id index : UInt16)
     let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
     try
       let szl ← orThrow <| S7.decodeSzl id index
-        (← client.readSzlFragments id index (UserDataAssembly.empty _ _) 0 deadline none)
+        (← client.gather (Exchange.szlService id index) deadline)
       decode szl
     catch error =>
       client.closeCurrent
@@ -345,29 +297,22 @@ def Client.readDiagnosticBuffer (client : Client) : IO (List Diagnostic.Entry) :
 def Client.getCpuState (client : Client) : IO S7.CpuState := do
   client.readSzlValue 0x0424 0 fun szl => orThrow <| S7.parseCpuState szl
 
-def Client.getPlcDateTime (client : Client) : IO S7.PlcDateTime := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeReadClock reference
-  client.readUserDataValue reference S7.clockGroup S7.readClockSubfunction request S7.decodePlcDateTime
+def Client.getPlcDateTime (client : Client) : IO S7.PlcDateTime :=
+  client.service <| Exchange.userDataValueService S7.clockGroup S7.readClockSubfunction S7.encodeReadClock
+    .readOnly S7.decodePlcDateTime
+
+/-- Run a USER_DATA service that changes something and returns nothing. -/
+private def Client.setUserData (client : Client) (group subfunction : UInt8)
+    (request : UInt16 → Except S7.EncodeError ByteArray) : IO Unit :=
+  client.service <| Exchange.userDataValueService group subfunction request .potentiallyMutating fun _ => .ok ()
 
 def Client.setPlcDateTime (client : Client) (value : S7.PlcDateTime) : IO Unit := do
-  let reference ← client.freshReference
   let payload ← inputOrThrow <| S7.encodePlcDateTime value
-  let request ← inputOrThrow <| S7.encodeSetClock reference payload
-  discard <| client.exchangeUserData reference S7.clockGroup S7.setClockSubfunction request
+  client.setUserData S7.clockGroup S7.setClockSubfunction fun reference => S7.encodeSetClock reference payload
 
 private def Client.plcControl (client : Client) (function : UInt8)
-    (encode : UInt16 → Except S7.EncodeError ByteArray) : IO Unit := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| encode reference
-  client.serialized do
-    try
-      let response ← client.exchangeWithRetries reference request client.config.reconnectRetries
-      decodeOrThrow <| S7.decodePlcControl reference function response
-    catch error =>
-      if classifyClientError error != .invalidInput && classifyClientError error != .plcRejected then
-        client.closeCurrent
-      throw error
+    (request : UInt16 → Except S7.EncodeError ByteArray) : IO Unit :=
+  client.service <| Exchange.controlService function request
 
 def Client.plcHotStart (client : Client) : IO Unit :=
   client.plcControl S7.startFunction S7.encodePlcHotStart
@@ -379,49 +324,23 @@ def Client.plcStop (client : Client) : IO Unit :=
   client.plcControl S7.stopFunction S7.encodePlcStop
 
 def Client.setSessionPassword (client : Client) (password : String) : IO Unit := do
-  let reference ← client.freshReference
   let encoded ← inputOrThrow <| S7.encodePassword password
-  let request ← inputOrThrow <| S7.encodeSetPassword reference encoded
-  discard <| client.exchangeUserData reference S7.securityGroup S7.enterPasswordSubfunction request
+  client.setUserData S7.securityGroup S7.enterPasswordSubfunction fun reference =>
+    S7.encodeSetPassword reference encoded
 
-def Client.clearSessionPassword (client : Client) : IO Unit := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeClearPassword reference
-  discard <| client.exchangeUserData reference S7.securityGroup S7.clearPasswordSubfunction request
+def Client.clearSessionPassword (client : Client) : IO Unit :=
+  client.setUserData S7.securityGroup S7.clearPasswordSubfunction S7.encodeClearPassword
 
-private def Client.userDataFragments (client : Client) (group subfunction : UInt8)
-    (firstRequest : UInt16 → Except S7.EncodeError ByteArray)
-    (state : UserDataAssembly.State (16 * 1024 * 1024) 256)
-    (sequence : UInt8) (deadline : Option Nat) (dataUnitReference : Option UInt8) : IO ByteArray := do
-  let reference ← client.freshReference
-  let request ← if state.count == 0 then inputOrThrow <| firstRequest reference
-    else inputOrThrow <| S7.encodeUserDataContinuation reference group subfunction sequence
-  let raw ← client.exchangeBytesWithRetries reference request
-    (if state.count == 0 then client.config.reconnectRetries else 0) false deadline .readOnly
-  let response ← decodeOrThrow <| S7.decodeUserDataResponse reference group subfunction raw
-  let fragmentReference ← decodeOrThrow <| S7.correlateUserDataFragment dataUnitReference response
-  let step ← orThrow <| UserDataAssembly.accept state response.payload response.hasMoreData
-  if response.hasMoreData then
-    have : 256 - step.after.count < 256 - state.count := by
-      have := step.count; have := step.after.countBounded; omega
-    client.userDataFragments group subfunction firstRequest step.after response.sequence deadline
-      (some fragmentReference)
-  else return step.after.data
-termination_by 256 - state.count
-
-def Client.listBlocks (client : Client) : IO S7.BlockCounts := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeListBlocks reference
-  client.readUserDataValue reference S7.blocksInfoGroup S7.listBlocksSubfunction request S7.decodeBlockCounts
+def Client.listBlocks (client : Client) : IO S7.BlockCounts :=
+  client.service <| Exchange.userDataValueService S7.blocksInfoGroup S7.listBlocksSubfunction S7.encodeListBlocks
+    .readOnly S7.decodeBlockCounts
 
 def Client.listBlocksOfType (client : Client) (blockType : S7.BlockType) :
     IO (Array S7.BlockEntry) :=
   client.serialized do
     let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
     try
-      let payload ← client.userDataFragments S7.blocksInfoGroup S7.listBlocksOfTypeSubfunction
-        (fun reference => S7.encodeListBlocksOfType reference blockType)
-        (UserDataAssembly.empty _ _) 0 deadline none
+      let payload ← client.gather (Exchange.blockListService blockType) deadline
       orThrow <| S7.decodeBlockEntries payload
     catch error =>
       client.closeCurrent
@@ -432,57 +351,22 @@ def Client.listBlocksOfType (client : Client) (blockType : S7.BlockType) :
 def Client.getBlockInfo (client : Client) (blockType : S7.BlockType) (number : Nat) :
     IO S7.BlockInfo := do
   inputOrThrow <| S7.validateBlockInfoNumber number
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeGetBlockInfo reference blockType number
-  client.readUserDataValue reference S7.blocksInfoGroup S7.blockInfoSubfunction request fun payload => do
-    let info ← S7.decodeBlockInfo payload
-    S7.correlateBlockInfo number info
+  client.service <| Exchange.userDataValueService S7.blocksInfoGroup S7.blockInfoSubfunction
+    (fun reference => S7.encodeGetBlockInfo reference blockType number) .readOnly fun payload => do
+      let info ← S7.decodeBlockInfo payload
+      S7.correlateBlockInfo number info
 
 private def uploadSafetyLimit : Nat := 64 * 1024 * 1024
 
-private def Client.uploadFragments (client : Client) (uploadId : UInt8)
-    (fragmentNumber : Nat) (state : Upload.State uploadSafetyLimit) (deadline : Option Nat) :
-    IO (Upload.State uploadSafetyLimit) := do
-  if hlimit : fragmentNumber >= 65536 then
-    throw <| ClientError.protocol "block upload exceeded the 65536-fragment safety limit"
-  else
-    let reference ← client.freshReference
-    let request ← inputOrThrow <| S7.encodeUpload reference uploadId
-    let response ← client.exchangeWithRetries reference request 0 false deadline
-    let fragment ← decodeOrThrow <| S7.decodeUploadFragment reference response
-    let accepted ← decodeOrThrow <| Upload.accept state fragment
-    if fragment.isLast then return accepted.after
-    have : 65536 - (fragmentNumber + 1) < 65536 - fragmentNumber := by omega
-    client.uploadFragments uploadId (fragmentNumber + 1) accepted.after deadline
-termination_by 65536 - fragmentNumber
-
+/-- `Exchange.upload` on the client's connection; `Exchange.upload_ok` proves that its bytes
+    are the fragments the PLC sent, in order. -/
 private def Client.uploadBlockValue (client : Client) (blockType : S7.BlockType)
     (number : Nat) (decode : ByteArray → IO α) : IO α :=
   client.serialized do
     try
       let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
-      let startReference ← client.freshReference
-      let startRequest ← inputOrThrow <| S7.encodeStartUpload startReference blockType number
-      let startResponse ← client.exchangeWithRetries startReference startRequest
-        client.config.reconnectRetries false deadline
-      let upload ← decodeOrThrow <| S7.decodeStartUpload startReference startResponse
-      let transferred ← try
-        let ready ← decodeOrThrow <| Upload.start uploadSafetyLimit upload.loadSize
-        client.uploadFragments upload.uploadId 0 ready deadline
-      catch error =>
-          let endReference ← client.freshReference
-          try
-            let endRequest ← inputOrThrow <| S7.encodeEndUpload endReference upload.uploadId
-            let endResponse ← client.exchangeWithRetries endReference endRequest 0 false deadline
-            decodeOrThrow <| S7.decodeEndUpload endReference endResponse
-          catch _ => pure ()
-          throw error
-      let endReference ← client.freshReference
-      let endRequest ← inputOrThrow <| S7.encodeEndUpload endReference upload.uploadId
-      let endResponse ← client.exchangeWithRetries endReference endRequest 0 false deadline
-      decodeOrThrow <| S7.decodeEndUpload endReference endResponse
-      let completed ← decodeOrThrow <| Upload.finish transferred
-      decode completed.assembly.data
+      decode (← Exchange.upload (client.session deadline) blockType number client.config.reconnectRetries
+        uploadSafetyLimit)
     catch error =>
       client.closeCurrent
       throw error
@@ -512,78 +396,16 @@ def Client.compress (client : Client) : IO Unit :=
 def Client.copyRamToRom (client : Client) : IO Unit :=
   client.controlService S7.encodeCopyRamToRom
 
-private def Client.receiveServerJob (client : Client) (transferDeadline : Option Nat) : IO S7.JobPdu := do
-  Transport.checkReceiveDeadline transferDeadline
-  let some connection ← client.connection.get
-    | throw <| ClientError.disconnected "S7 client is disconnected"
-  let pduLength ← client.currentPduLength.get
-  orThrow <| S7.decodeJobPdu
-    (← Transport.receiveDataUntil connection.socket
-      (Transport.earlierReceiveDeadline
-        (← Transport.receiveDeadline client.config.operationTimeoutMs) transferDeadline) pduLength.toNat)
-
-private def Client.sendServerResponse (client : Client) (response : ByteArray) : IO Unit := do
-  let some connection ← client.connection.get
-    | throw <| ClientError.disconnected "S7 client is disconnected"
-  Transport.sendData connection.socket response client.config.operationTimeoutMs
-
-private def Client.serveDownloadFragments (client : Client) (blockType : S7.BlockType)
-    (number : Nat) (blockData : ByteArray) (state : Download.State blockData)
-    (maxSlice fragmentNumber : Nat) (deadline : Option Nat) : IO (Download.State blockData) := do
-  if hlimit : fragmentNumber >= 65536 then
-    throw <| ClientError.protocol "block download exceeded the 65536-fragment safety limit"
-  else
-    let job ← client.receiveServerJob deadline
-    decodeOrThrow <| S7.validateDownloadServiceRequest job S7.downloadFunction blockType number
-    let some fragment := Download.nextFragment blockData state maxSlice
-      | throw <| ClientError.protocol "unexpected PLC download fragment request"
-    let isLast := fragment.after.phase == .awaitingEnd
-    let response ← inputOrThrow <|
-      S7.encodeDownloadFragmentResponse job.reference isLast fragment.chunk
-    Transport.checkReceiveDeadline deadline
-    client.sendServerResponse response
-    if isLast then return fragment.after
-    have : 65536 - (fragmentNumber + 1) < 65536 - fragmentNumber := by omega
-    client.serveDownloadFragments blockType number blockData fragment.after maxSlice (fragmentNumber + 1) deadline
-termination_by 65536 - fragmentNumber
-
 /-- Download a complete load-memory block returned by `fullUpload`. Classic S7
     download is PLC-driven: after the initial request the PLC asks for each
-    fragment, then the client inserts the transferred block. -/
+    fragment, then the client inserts the transferred block. `Exchange.download_sends`
+    proves that it is inserted only after the PLC took all of it. -/
 def Client.downloadBlock (client : Client) (blockType : S7.BlockType) (number : Nat)
     (blockData : ByteArray) : IO Unit :=
   client.serialized do
     try
-      if blockData.size < 36 then
-        throw <| ClientError.invalidInput "download data must contain a 36-byte compact block header"
-      let (mc7Size, _) ← orThrow <| ({ data := blockData, offset := 34 } : Cursor).readUInt16BE
-      if 36 + mc7Size.toNat > blockData.size then
-        throw <| ClientError.invalidInput "compact block header declares more MC7 data than supplied"
       let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
-      let startReference ← client.freshReference
-      let startRequest ← inputOrThrow <| S7.encodeRequestDownload startReference blockType number
-        blockData.size mc7Size.toNat
-      let startResponse ← client.exchangeWithRetries startReference startRequest
-        client.config.reconnectRetries false deadline
-      decodeOrThrow <| S7.decodeRequestDownloadAck startReference startResponse
-      let pduLength ← client.negotiatedPduLength
-      if pduLength.toNat <= 18 then
-        throw <| ClientError.protocol "negotiated PDU is too small for block download"
-      let some ready := Download.acknowledge (Download.start blockData)
-        | throw <| ClientError.lifecycle "download request acknowledgement was not accepted"
-      let transferred ← client.serveDownloadFragments blockType number blockData ready
-        (pduLength.toNat - 18) 0 deadline
-      let ended ← client.receiveServerJob deadline
-      decodeOrThrow <| S7.validateDownloadServiceRequest ended S7.downloadEndedFunction
-        blockType number
-      let some _ := Download.finish blockData transferred
-        | throw <| ClientError.protocol "PLC ended an incomplete block download"
-      Transport.checkReceiveDeadline deadline
-      client.sendServerResponse (← inputOrThrow <| S7.encodeDownloadEndedResponse ended.reference)
-      let insertReference ← client.freshReference
-      let insertRequest ← inputOrThrow <| S7.encodeInsertBlock insertReference blockType number
-      let insertResponse ← client.exchangeWithRetries insertReference insertRequest 0 false deadline
-      decodeOrThrow <| S7.decodePlcControl insertReference S7.startFunction insertResponse
+      Exchange.download (client.session deadline) blockType number blockData client.config.reconnectRetries
     catch error =>
       client.closeCurrent
       throw error
@@ -596,15 +418,6 @@ def Client.readProcessImagePartitions (client : Client) (ob : Option UInt16 := n
     | none => ((0x0025 : UInt16), (0 : UInt16))
     | some ob => (0x0225, ob)
   client.readSzlValue szlId index fun szl => orThrow <| S7.decodeProcessImagePartitions szl
-
-/-- The client during one transfer. -/
-private def Client.session (client : Client) (deadline : Option Nat) :
-    Exchange.Session IO Transport.Connection where
-  toLink := client.link deadline
-  freshReference := client.freshReference
-  pduLength := client.negotiatedPduLength
-  maxStale := client.config.maxStaleResponses
-  allowMutatingRetries := client.config.allowPotentiallyMutatingRetries
 
 /-- `Exchange.readArea` on the client's connection; `Exchange.readArea_ok` proves that its
     bytes are those of the replies to its planned requests. -/
@@ -731,254 +544,15 @@ def Client.writeTag (client : Client) (tag : TagAddress.Tag) (values : List TagV
   | some bytes => client.writeArea area tag.db.toUInt16 tag.offset ⟨bytes.toArray⟩
   | none => throw <| ClientError.invalidInput s!"values do not fit tag type {String.mk tag.datatype}"
 
-def readResponseContribution (range : S7.MemoryRange) : Nat :=
-  let size := range.count * range.area.elementSize
-  4 + size + size % 2
-
-def takeReadBatch (pduLength : Nat) : List S7.MemoryRange →
-    Nat → Nat → Nat → List S7.MemoryRange → List S7.MemoryRange × List S7.MemoryRange
-  | [], _, _, _, selected => (selected.reverse, [])
-  | pending@(range :: rest), count, requestSize, responseSize, selected =>
-      let nextRequestSize := requestSize + 12
-      let nextResponseSize := responseSize + readResponseContribution range
-      if range.count > 0 && MultiValidation.readLengthRepresentable range && count < S7.maxItemCount &&
-          nextRequestSize ≤ pduLength && nextResponseSize ≤ pduLength then
-        takeReadBatch pduLength rest (count + 1) nextRequestSize nextResponseSize (range :: selected)
-      else
-        (selected.reverse, pending)
-
-/-- Read batching returns an order-preserving prefix and suffix partition: no
-    requested range is lost, duplicated, or reordered. -/
-theorem takeReadBatch_preserves_order (pduLength : Nat)
-    (pending : List S7.MemoryRange) (count requestSize responseSize : Nat)
-    (selected : List S7.MemoryRange) :
-    let result := takeReadBatch pduLength pending count requestSize responseSize selected
-    result.1 ++ result.2 = selected.reverse ++ pending := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simp [takeReadBatch]
-  | cons range rest ih =>
-      simp only [takeReadBatch]
-      split
-      · simpa [List.reverse_cons, List.append_assoc] using
-          ih (count + 1) (requestSize + 12)
-            (responseSize + readResponseContribution range) (range :: selected)
-      · simp
-
-/-- A read batch never exceeds the classic S7 item-count limit. -/
-theorem takeReadBatch_count_le (pduLength : Nat)
-    (pending : List S7.MemoryRange) (count requestSize responseSize : Nat)
-    (selected : List S7.MemoryRange) (hselected : selected.length = count)
-    (hcount : count ≤ S7.maxItemCount) :
-    let result := takeReadBatch pduLength pending count requestSize responseSize selected
-    result.1.length ≤ S7.maxItemCount := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeReadBatch, hselected] using hcount
-  | cons range rest ih =>
-      simp only [takeReadBatch]
-      split
-      case isTrue hcondition =>
-        have hproperties := hcondition
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hproperties
-        apply ih (count + 1) (requestSize + 12)
-          (responseSize + readResponseContribution range) (range :: selected)
-        · simp [hselected]
-        · exact Nat.add_one_le_iff.mpr hproperties.1.1.2
-      case isFalse =>
-        simpa [hselected] using hcount
-
-/-- The request size represented by a selected read batch stays within the
-    negotiated PDU budget. -/
-theorem takeReadBatch_request_size_le (pduLength base : Nat)
-    (pending : List S7.MemoryRange) (count requestSize responseSize : Nat)
-    (selected : List S7.MemoryRange) (hselected : selected.length = count)
-    (hrequest : requestSize = base + 12 * count)
-    (hrequestLe : requestSize ≤ pduLength) :
-    let result := takeReadBatch pduLength pending count requestSize responseSize selected
-    base + 12 * result.1.length ≤ pduLength := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeReadBatch, hselected, hrequest] using hrequestLe
-  | cons range rest ih =>
-      simp only [takeReadBatch]
-      split
-      case isTrue hcondition =>
-        have hproperties := hcondition
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hproperties
-        apply ih (count + 1) (requestSize + 12)
-          (responseSize + readResponseContribution range) (range :: selected)
-        · simp [hselected]
-        · rw [hrequest]
-          omega
-        · exact hproperties.1.2
-      case isFalse =>
-        simpa [hselected, hrequest] using hrequestLe
-
-def readResponseContributions (ranges : List S7.MemoryRange) : Nat :=
-  (ranges.map readResponseContribution).sum
-
-@[simp] theorem readResponseContributions_reverse (ranges : List S7.MemoryRange) :
-    readResponseContributions ranges.reverse = readResponseContributions ranges := by
-  simp [readResponseContributions, List.map_reverse, List.sum_reverse]
-
-/-- The response size represented by a selected read batch stays within the
-    negotiated PDU budget. -/
-theorem takeReadBatch_response_size_le (pduLength base : Nat)
-    (pending : List S7.MemoryRange) (count requestSize responseSize : Nat)
-    (selected : List S7.MemoryRange)
-    (hresponse : responseSize = base + readResponseContributions selected)
-    (hresponseLe : responseSize ≤ pduLength) :
-    let result := takeReadBatch pduLength pending count requestSize responseSize selected
-    base + readResponseContributions result.1 ≤ pduLength := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeReadBatch, hresponse] using hresponseLe
-  | cons range rest ih =>
-      simp only [takeReadBatch]
-      split
-      case isTrue hcondition =>
-        have hproperties := hcondition
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hproperties
-        apply ih (count + 1) (requestSize + 12)
-          (responseSize + readResponseContribution range) (range :: selected)
-        · simp [readResponseContributions, hresponse]
-          omega
-        · exact hproperties.2
-      case isFalse =>
-        simpa [hresponse] using hresponseLe
-
-/-- The read batch selected by the client fits both negotiated request and
-    response budgets. -/
-theorem takeReadBatch_fits (pduLength : Nat) (pending : List S7.MemoryRange)
-    (hrequest : 12 ≤ pduLength) (hresponse : 14 ≤ pduLength) :
-    let result := takeReadBatch pduLength pending 0 12 14 []
-    12 + 12 * result.1.length ≤ pduLength ∧
-      14 + readResponseContributions result.1 ≤ pduLength := by
-  constructor
-  · exact takeReadBatch_request_size_le pduLength 12 pending 0 12 14 []
-      (by simp) (by simp) hrequest
-  · exact takeReadBatch_response_size_le pduLength 14 pending 0 12 14 []
-      (by simp [readResponseContributions]) hresponse
-
-/-- Every selected read has a positive element count. -/
-theorem takeReadBatch_positive (pduLength : Nat)
-    (pending : List S7.MemoryRange) (count requestSize responseSize : Nat)
-    (selected : List S7.MemoryRange)
-    (hselected : ∀ range ∈ selected, 0 < range.count) :
-    ∀ range ∈ (takeReadBatch pduLength pending count requestSize responseSize selected).1,
-      0 < range.count := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeReadBatch] using hselected
-  | cons range rest ih =>
-    simp only [takeReadBatch]
-    split
-    case isTrue hcondition =>
-      have hproperties := hcondition
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hproperties
-      apply ih (count + 1) (requestSize + 12)
-        (responseSize + readResponseContribution range) (range :: selected)
-      intro item hitem
-      rcases List.mem_cons.mp hitem with heq | hmem
-      · subst item
-        exact hproperties.1.1.1.1
-      · exact hselected item hmem
-    case isFalse => simpa using hselected
-
-/-- Every selected read can represent its successful response's length field. -/
-theorem takeReadBatch_lengths (pduLength : Nat)
-    (pending : List S7.MemoryRange) (count requestSize responseSize : Nat)
-    (selected : List S7.MemoryRange)
-    (hselected : ∀ range ∈ selected, MultiValidation.readLengthRepresentable range = true) :
-    ∀ range ∈ (takeReadBatch pduLength pending count requestSize responseSize selected).1,
-      MultiValidation.readLengthRepresentable range = true := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeReadBatch] using hselected
-  | cons range rest ih =>
-    simp only [takeReadBatch]
-    split
-    case isTrue hcondition =>
-      have hproperties := hcondition
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hproperties
-      apply ih (count + 1) (requestSize + 12)
-        (responseSize + readResponseContribution range) (range :: selected)
-      intro item hitem
-      rcases List.mem_cons.mp hitem with heq | hmem
-      · subst item
-        exact hproperties.1.1.1.2
-      · exact hselected item hmem
-    case isFalse => simpa using hselected
-
-/-- A certificate for the exact read planner used by the client, including its
-    unprocessed suffix. Budget accounting conservatively includes final padding. -/
-structure ReadBatchPlan (pduLength : Nat) (pending : List S7.MemoryRange) where
-  selected : List S7.MemoryRange
-  remaining : List S7.MemoryRange
-  partition : selected ++ remaining = pending
-  countBound : selected.length ≤ S7.maxItemCount
-  positive : ∀ range ∈ selected, 0 < range.count
-  lengths : ∀ range ∈ selected, MultiValidation.readLengthRepresentable range = true
-  budgets : 14 ≤ pduLength →
-    12 + 12 * selected.length ≤ pduLength ∧
-      14 + readResponseContributions selected ≤ pduLength
-
-def planReadBatch (pduLength : Nat) (pending : List S7.MemoryRange) :
-    ReadBatchPlan pduLength pending :=
-  let result := takeReadBatch pduLength pending 0 12 14 []
-  { selected := result.1, remaining := result.2
-    partition := by simpa using takeReadBatch_preserves_order pduLength pending 0 12 14 []
-    countBound := takeReadBatch_count_le pduLength pending 0 12 14 [] (by simp)
-      (by decide)
-    positive := takeReadBatch_positive pduLength pending 0 12 14 [] (by simp)
-    lengths := takeReadBatch_lengths pduLength pending 0 12 14 [] (by simp)
-    budgets := fun h => takeReadBatch_fits pduLength pending (by omega) h }
-
-private def Client.readMultiBatch (client : Client) (ranges : Array S7.MemoryRange)
-    (deadline : Option Nat) (retries : Nat) : IO (Array S7.ReadItemResult) := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeAreaReadMany reference ranges
-  let pduLength ← client.negotiatedPduLength
-  if request.size > pduLength.toNat then
-    throw <| ClientError.invalidInput
-      s!"multi-read request exceeds negotiated PDU length {pduLength}"
-  let response ← client.exchangeWithRetries reference request retries false deadline .readOnly
-  decodeOrThrow <| S7.decodeAreaReadMany reference ranges response
-
-/-- Read the planned chunk requests of one logical item in order
-    (`MultiValidation.chunkRanges`), stopping at the first item failure. -/
-private def Client.readMultiChunks (client : Client) (chunks : List S7.MemoryRange)
-    (payload : ByteArray) (deadline : Option Nat) (retries : Nat) : IO S7.ReadItemResult :=
-  -- The loop is `IOPlan.readChunksLoop`; `IOPlan.readChunksLoop_log` proves its requests.
-  IOPlan.readChunksLoop
-    (fun chunk retries => do
-      let results ← client.readMultiBatch #[chunk] deadline retries
-      match results[0]? with
-      | some result => pure result
-      | none => throw <| ClientError.protocol "singleton multi-read omitted its result")
-    chunks payload retries
-
-/-- The batching loop of `Client.readMulti`: `IOPlan.batchLoop` with `planReadBatch`;
-    `IOPlan.batchLoop_log` proves which items each request carries. -/
-private def Client.readMultiLoop (client : Client) (pending : List S7.MemoryRange)
-    (results : Array S7.ReadItemResult) (deadline : Option Nat)
-    (retries : Nat) : IO (Array S7.ReadItemResult) :=
-  IOPlan.batchLoop (do pure (← client.negotiatedPduLength).toNat)
-    (fun pduLength pending =>
-      let plan := planReadBatch pduLength pending
-      ⟨(plan.selected, plan.remaining), plan.partition⟩)
-    (fun pduLength range retries _ => do
-      let maximum := MultiValidation.readMaximum pduLength range.area
-      if maximum = 0 then
-        throw <| ClientError.invalidInput "negotiated PDU cannot hold a multi-read item"
-      client.readMultiChunks
-        (MultiValidation.chunkRanges range (Chunking.counts range.count maximum))
-        ByteArray.empty deadline retries)
-    (fun batch retries _ => client.readMultiBatch batch.toArray deadline retries)
-    pending results retries
-
+/-- `Exchange.readMany` on the client's connection; `Exchange.readMany_ok` proves which replies
+    its results come from. -/
 def Client.readMulti (client : Client) (ranges : Array S7.MemoryRange) : IO (Array S7.ReadItemResult) :=
   client.serialized do
     for range in ranges do
       inputOrThrow <| MultiValidation.range range
     let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
     try
-      client.readMultiLoop ranges.toList #[] deadline client.config.reconnectRetries
+      Exchange.readMany (client.session deadline) ranges.toList client.config.reconnectRetries
     catch error =>
       client.closeCurrent
       throw error
@@ -1006,260 +580,10 @@ def Client.readTags (client : Client) (tags : List TagAddress.Tag) : IO (List (L
       | none => throw <| ClientError.protocol s!"tag {index} ({String.mk tag.datatype}) bytes hold no valid value"
   return values.toList
 
-def writeRequestContribution (item : S7.WriteItem) : Nat :=
-  12 + 4 + item.payload.size + item.payload.size % 2
-
-def takeWriteBatch (pduLength : Nat) : List S7.WriteItem →
-    Nat → Nat → Nat → List S7.WriteItem → List S7.WriteItem × List S7.WriteItem
-  | [], _, _, _, selected => (selected.reverse, [])
-  | pending@(item :: rest), count, requestSize, responseSize, selected =>
-      let nextRequestSize := requestSize + writeRequestContribution item
-      let nextResponseSize := responseSize + 1
-      let expectedSize := item.range.count * item.range.area.elementSize
-      if item.range.count > 0 && item.payload.size == expectedSize &&
-          MultiValidation.readLengthRepresentable item.range &&
-          count < S7.maxItemCount && nextRequestSize ≤ pduLength && nextResponseSize ≤ pduLength then
-        takeWriteBatch pduLength rest (count + 1) nextRequestSize nextResponseSize (item :: selected)
-      else
-        (selected.reverse, pending)
-
-/-- Write batching returns an order-preserving prefix and suffix partition: no
-    requested item is lost, duplicated, or reordered. -/
-theorem takeWriteBatch_preserves_order (pduLength : Nat)
-    (pending : List S7.WriteItem) (count requestSize responseSize : Nat)
-    (selected : List S7.WriteItem) :
-    let result := takeWriteBatch pduLength pending count requestSize responseSize selected
-    result.1 ++ result.2 = selected.reverse ++ pending := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simp [takeWriteBatch]
-  | cons item rest ih =>
-      simp only [takeWriteBatch]
-      split
-      · simpa [List.reverse_cons, List.append_assoc] using
-          ih (count + 1) (requestSize + writeRequestContribution item)
-            (responseSize + 1) (item :: selected)
-      · simp
-
-/-- A write batch never exceeds the classic S7 item-count limit. -/
-theorem takeWriteBatch_count_le (pduLength : Nat)
-    (pending : List S7.WriteItem) (count requestSize responseSize : Nat)
-    (selected : List S7.WriteItem) (hselected : selected.length = count)
-    (hcount : count ≤ S7.maxItemCount) :
-    let result := takeWriteBatch pduLength pending count requestSize responseSize selected
-    result.1.length ≤ S7.maxItemCount := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeWriteBatch, hselected] using hcount
-  | cons item rest ih =>
-      simp only [takeWriteBatch]
-      split
-      case isTrue hcondition =>
-        have hproperties := hcondition
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hproperties
-        apply ih (count + 1) (requestSize + writeRequestContribution item)
-          (responseSize + 1) (item :: selected)
-        · simp [hselected]
-        · exact Nat.add_one_le_iff.mpr hproperties.1.1.2
-      case isFalse =>
-        simpa [hselected] using hcount
-
-def writeRequestContributions (items : List S7.WriteItem) : Nat :=
-  (items.map writeRequestContribution).sum
-
-@[simp] theorem writeRequestContributions_reverse (items : List S7.WriteItem) :
-    writeRequestContributions items.reverse = writeRequestContributions items := by
-  simp [writeRequestContributions, List.map_reverse, List.sum_reverse]
-
-/-- The request size represented by a selected write batch stays within the
-    negotiated PDU budget. -/
-theorem takeWriteBatch_request_size_le (pduLength base : Nat)
-    (pending : List S7.WriteItem) (count requestSize responseSize : Nat)
-    (selected : List S7.WriteItem)
-    (hrequest : requestSize = base + writeRequestContributions selected)
-    (hrequestLe : requestSize ≤ pduLength) :
-    let result := takeWriteBatch pduLength pending count requestSize responseSize selected
-    base + writeRequestContributions result.1 ≤ pduLength := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeWriteBatch, hrequest] using hrequestLe
-  | cons item rest ih =>
-      simp only [takeWriteBatch]
-      split
-      case isTrue hcondition =>
-        have hproperties := hcondition
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hproperties
-        apply ih (count + 1) (requestSize + writeRequestContribution item)
-          (responseSize + 1) (item :: selected)
-        · simp [writeRequestContributions, hrequest]
-          omega
-        · exact hproperties.1.2
-      case isFalse =>
-        simpa [hrequest] using hrequestLe
-
-/-- The response size represented by a selected write batch stays within the
-    negotiated PDU budget. -/
-theorem takeWriteBatch_response_size_le (pduLength base : Nat)
-    (pending : List S7.WriteItem) (count requestSize responseSize : Nat)
-    (selected : List S7.WriteItem) (hselected : selected.length = count)
-    (hresponse : responseSize = base + count)
-    (hresponseLe : responseSize ≤ pduLength) :
-    let result := takeWriteBatch pduLength pending count requestSize responseSize selected
-    base + result.1.length ≤ pduLength := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeWriteBatch, hselected, hresponse] using hresponseLe
-  | cons item rest ih =>
-      simp only [takeWriteBatch]
-      split
-      case isTrue hcondition =>
-        have hproperties := hcondition
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hproperties
-        apply ih (count + 1) (requestSize + writeRequestContribution item)
-          (responseSize + 1) (item :: selected)
-        · simp [hselected]
-        · rw [hresponse]
-          omega
-        · exact hproperties.2
-      case isFalse =>
-        simpa [hselected, hresponse] using hresponseLe
-
-/-- The write batch selected by the client fits both negotiated request and
-    response budgets. -/
-theorem takeWriteBatch_fits (pduLength : Nat) (pending : List S7.WriteItem)
-    (hrequest : 12 ≤ pduLength) (hresponse : 14 ≤ pduLength) :
-    let result := takeWriteBatch pduLength pending 0 12 14 []
-    12 + writeRequestContributions result.1 ≤ pduLength ∧
-      14 + result.1.length ≤ pduLength := by
-  constructor
-  · exact takeWriteBatch_request_size_le pduLength 12 pending 0 12 14 []
-      (by simp [writeRequestContributions]) hrequest
-  · exact takeWriteBatch_response_size_le pduLength 14 pending 0 12 14 []
-      (by simp) (by simp) hresponse
-
-/-- Every selected write has a positive count and an exactly matching payload. -/
-theorem takeWriteBatch_payloads (pduLength : Nat)
-    (pending : List S7.WriteItem) (count requestSize responseSize : Nat)
-    (selected : List S7.WriteItem)
-    (hselected : ∀ item ∈ selected, 0 < item.range.count ∧
-      item.payload.size = item.range.count * item.range.area.elementSize) :
-    ∀ item ∈ (takeWriteBatch pduLength pending count requestSize responseSize selected).1,
-      0 < item.range.count ∧
-        item.payload.size = item.range.count * item.range.area.elementSize := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeWriteBatch] using hselected
-  | cons item rest ih =>
-    simp only [takeWriteBatch]
-    split
-    case isTrue hcondition =>
-      have hproperties := hcondition
-      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hproperties
-      apply ih (count + 1) (requestSize + writeRequestContribution item)
-        (responseSize + 1) (item :: selected)
-      intro next hnext
-      rcases List.mem_cons.mp hnext with heq | hmem
-      · subst next
-        exact hproperties.1.1.1.1
-      · exact hselected next hmem
-    case isFalse => simpa using hselected
-
-/-- Every selected write has a representable data-length field. -/
-theorem takeWriteBatch_lengths (pduLength : Nat)
-    (pending : List S7.WriteItem) (count requestSize responseSize : Nat)
-    (selected : List S7.WriteItem)
-    (hselected : ∀ item ∈ selected, MultiValidation.readLengthRepresentable item.range = true) :
-    ∀ item ∈ (takeWriteBatch pduLength pending count requestSize responseSize selected).1,
-      MultiValidation.readLengthRepresentable item.range = true := by
-  induction pending generalizing count requestSize responseSize selected with
-  | nil => simpa [takeWriteBatch] using hselected
-  | cons item rest ih =>
-    simp only [takeWriteBatch]
-    split
-    case isTrue hcondition =>
-      have hproperties := hcondition
-      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hproperties
-      apply ih (count + 1) (requestSize + writeRequestContribution item)
-        (responseSize + 1) (item :: selected)
-      intro next hnext
-      rcases List.mem_cons.mp hnext with heq | hmem
-      · subst next
-        exact hproperties.1.1.1.2
-      · exact hselected next hmem
-    case isFalse => simpa using hselected
-
-/-- A certificate for the exact write planner used by the client. -/
-structure WriteBatchPlan (pduLength : Nat) (pending : List S7.WriteItem) where
-  selected : List S7.WriteItem
-  remaining : List S7.WriteItem
-  partition : selected ++ remaining = pending
-  countBound : selected.length ≤ S7.maxItemCount
-  payloads : ∀ item ∈ selected, 0 < item.range.count ∧
-    item.payload.size = item.range.count * item.range.area.elementSize
-  lengths : ∀ item ∈ selected, MultiValidation.readLengthRepresentable item.range = true
-  budgets : 14 ≤ pduLength →
-    12 + writeRequestContributions selected ≤ pduLength ∧
-      14 + selected.length ≤ pduLength
-
-def planWriteBatch (pduLength : Nat) (pending : List S7.WriteItem) :
-    WriteBatchPlan pduLength pending :=
-  let result := takeWriteBatch pduLength pending 0 12 14 []
-  { selected := result.1, remaining := result.2
-    partition := by simpa using takeWriteBatch_preserves_order pduLength pending 0 12 14 []
-    countBound := takeWriteBatch_count_le pduLength pending 0 12 14 [] (by simp)
-      (by decide)
-    payloads := takeWriteBatch_payloads pduLength pending 0 12 14 [] (by simp)
-    lengths := takeWriteBatch_lengths pduLength pending 0 12 14 [] (by simp)
-    budgets := fun h => takeWriteBatch_fits pduLength pending (by omega) h }
-
-private def Client.writeMultiBatch (client : Client) (items : Array S7.WriteItem)
-    (deadline : Option Nat) (retries : Nat) (firstItemIndex : Nat)
-    (chunkByteOffset : Nat := 0) : IO (Array S7.WriteItemResult) := do
-  let reference ← client.freshReference
-  let request ← inputOrThrow <| S7.encodeAreaWriteMany reference items
-  let pduLength ← client.negotiatedPduLength
-  if request.size > pduLength.toNat then
-    throw <| ClientError.invalidInput
-      s!"multi-write request exceeds negotiated PDU length {pduLength}"
-  Transport.checkReceiveDeadline deadline
-  unless ← client.isConnected do throw <| ClientError.disconnected "S7 client is disconnected"
-  let response ← client.exchangeWithRetries reference request retries false deadline .potentiallyMutating
-    (client.writeProgress.modify WriteProgress.State.replay)
-    (do
-      let locations := items.mapIdx fun index item => {
-        range := item.range, itemIndex := some (firstItemIndex + index), chunkByteOffset }
-      client.writeProgress.set (← orThrow <| (← client.writeProgress.get).sent locations))
-  let results ← decodeOrThrow <| S7.decodeAreaWriteMany reference items.size response
-  client.writeProgress.set (← orThrow <| (← client.writeProgress.get).acknowledge results)
-  return results
-
-private def Client.writeMultiChunks (client : Client) (item : S7.WriteItem)
-    (offset : Nat) (chunks : List Nat) (deadline : Option Nat)
-    (retries : Nat) (itemIndex : Nat) : IO S7.WriteItemResult :=
-  -- The loop is `IOPlan.writeChunksLoop`; `IOPlan.writeChunksLoop_log` proves its requests.
-  IOPlan.writeChunksLoop
-    (fun chunk retries chunkByteOffset => do
-      let results ← client.writeMultiBatch #[chunk] deadline retries itemIndex chunkByteOffset
-      match results[0]? with
-      | some result => pure result
-      | none => throw <| ClientError.protocol "singleton multi-write omitted its result")
-    item offset chunks retries
-
-/-- The batching loop of `Client.writeMulti`: `IOPlan.batchLoop` with `planWriteBatch`;
-    `IOPlan.batchLoop_log` proves which items each request carries. -/
-private def Client.writeMultiLoop (client : Client) (pending : List S7.WriteItem)
-    (results : Array S7.WriteItemResult) (deadline : Option Nat)
-    (retries : Nat) : IO (Array S7.WriteItemResult) :=
-  IOPlan.batchLoop (do pure (← client.negotiatedPduLength).toNat)
-    (fun pduLength pending =>
-      let plan := planWriteBatch pduLength pending
-      ⟨(plan.selected, plan.remaining), plan.partition⟩)
-    (fun pduLength item retries done => do
-      let maximum := MultiValidation.writeMaximum pduLength item.range.area
-      if maximum = 0 then
-        throw <| ClientError.invalidInput "negotiated PDU cannot hold a multi-write item"
-      client.writeMultiChunks item 0 (Chunking.counts item.range.count maximum) deadline retries done)
-    (fun batch retries done => client.writeMultiBatch batch.toArray deadline retries done)
-    pending results retries
-
 /-- Both success and failure retain per-wire-item progress. A PLC item rejection
     may follow acknowledged chunks of the same logical item. Wire ranges retain
-    addresses rather than claiming that a whole logical item was atomic. -/
+    addresses rather than claiming that a whole logical item was atomic. The writes are
+    `Exchange.writeMany`; `Exchange.writeMany_sends` proves which requests it sends. -/
 def Client.writeMultiDetailed (client : Client) (items : Array S7.WriteItem) :
     IO (Except WriteFailure (Array S7.WriteItemResult × WriteProgress)) :=
   client.serialized do
@@ -1269,7 +593,15 @@ def Client.writeMultiDetailed (client : Client) (items : Array S7.WriteItem) :
       let pduLength ← client.negotiatedPduLength
       inputOrThrow <| MultiValidation.writes pduLength.toNat items
       let deadline ← Transport.receiveDeadline client.config.transferReceiveTimeoutMs
-      let results ← client.writeMultiLoop items.toList #[] deadline client.config.reconnectRetries
+      let results ← Exchange.writeMany (client.session deadline) {
+        sending := fun items firstItemIndex chunkByteOffset => do
+          let locations := items.mapIdx fun index item => {
+            range := item.range, itemIndex := some (firstItemIndex + index), chunkByteOffset }
+          client.writeProgress.set (← orThrow <| (← client.writeProgress.get).sent locations)
+        replaying := client.writeProgress.modify WriteProgress.State.replay
+        acknowledged := fun results => do
+          client.writeProgress.set (← orThrow <| (← client.writeProgress.get).acknowledge results)
+      } items.toList client.config.reconnectRetries
       return .ok (results, ← client.takeWriteProgress)
     catch error =>
       if classifyClientError error != .invalidInput then client.closeCurrent

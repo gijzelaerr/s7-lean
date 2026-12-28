@@ -6,7 +6,7 @@ import LeanS7.MultiValidation
 The chunk loops of `Client.readArea`, `Client.writeArea`, `Client.readMulti` and
 `Client.writeMulti`, generic over the monad and the per-chunk exchange. The client runs
 these definitions in `IO` with its real exchange (reference allocation, encoding, PDU
-checks, `exchangeWithRetries`, decoding); `IOPlanAssurance` runs the same definitions with
+checks, `Exchange.exchange`, decoding); `IOPlanAssurance` runs the same definitions with
 a recording exchange and proves which requests they issue. Each loop passes `retries` to
 its first exchange and `0` to the later ones, and stops at the first exchange that fails
 (a thrown error, or an item failure for the multi-item loops).
@@ -108,7 +108,7 @@ def batchLoop {m : Type → Type} [Monad m] {α R : Type} (pduLength : m Nat)
       batchLoop pduLength plan single batch planned.val.2 (results ++ rs) 0
 termination_by pending => pending.length
 
-/-- The retry loop of `Client.exchangeWithRetries`: run `attempt` (the first time without a
+/-- The retry loop of `Exchange.exchange`: run `attempt` (the first time without a
 reconnect, afterwards with one); on a failure ask `next` for the budget left after it, which is
 `none` to give up or a number below `remaining`. The loop returns the first success or the
 failure it gave up on. Each retry lowers the budget, so the loop ends. -/

@@ -13,13 +13,14 @@ exchanges.
 The theorems state that the requests issued are exactly the planned requests up to and
 including the first one that fails (`throughFirstFailure`), so they are a prefix of the
 plan, and the whole plan when every request succeeds. They do not cover the exchange
-itself (encoding, retransmission inside `exchangeWithRetries`, sockets).
+itself (encoding, retransmission inside `Exchange.exchange`, sockets).
+`ExchangeAssurance` and `AreaTransferAssurance` do.
 
-The batching loop `batchLoop` of `Client.readMultiLoop` and `Client.writeMultiLoop` sends the
+The batching loop `batchLoop` of `Client.readMulti` and `Client.writeMulti` sends the
 items in order, each in exactly one request, each request the client's planned batch of what
 is still pending (or the first pending item alone): `batchLoop_log`.
 
-The retry loop `retryLoop` of `Client.exchangeWithRetries` and `Client.exchangeBytesWithRetries`
+The retry loop `retryLoop` of `Exchange.exchange`
 makes one attempt and at most `remaining` reconnecting retries (`retryLoop_log`), and exactly one
 attempt when the retry policy refuses (`retryLoop_no_retry`).
 -/
@@ -432,7 +433,7 @@ theorem batchLoop_log {α R : Type} (p : Nat)
             rw [hpart] at this
             exact this
 
-/-- `Client.exchangeWithRetries` makes one attempt, without a reconnect when it starts without
+/-- `Exchange.exchange` makes one attempt, without a reconnect when it starts without
     one, and then at most `remaining` more, each after a reconnect: whatever each attempt and
     the retry decision return, as long as an attempt records itself and the decision records
     nothing. -/

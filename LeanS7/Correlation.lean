@@ -1,7 +1,7 @@
 namespace LeanS7.Correlation
 
 /-- The pure decision core for one in-flight request on the serialized client
-    connection. `Client.exchangeBytesCurrent` calls `step` for every received
+    connection. `Exchange.awaitReply` calls `step` for every received
     PDU; only the receive/send IO stays in `Client.lean`. -/
 structure Waiting where
   /-- PDU reference of the one request whose reply is being awaited. -/
@@ -75,7 +75,7 @@ inductive Scan where
   deriving Repr, BEq
 
 /-- Iterate `step` over a finite sequence of received references; this is the
-    loop in `Client.exchangeBytesCurrent` with the receive IO abstracted away. -/
+    loop in `Exchange.awaitReply` with the receive IO abstracted away. -/
 def scan : Waiting → List UInt16 → Scan
   | _, [] => .awaiting
   | waiting, incoming :: rest =>
