@@ -38,6 +38,11 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   the exchange; the client's area operations run it.
 - `LeanS7/AreaTransferAssurance.lean`: proofs that a read's bytes are those of the replies to its planned requests, and
   that a write sends only its planned pieces, in order, each once.
+- `LeanS7/BatchPlan.lean`: which pending items the next multi-item request carries, within the PDU length.
+- `LeanS7/MultiTransfer.lean`: multi-item reads and writes over the exchange; `Client.readMulti` and `Client.writeMulti`
+  run it.
+- `LeanS7/MultiTransferAssurance.lean`: proofs that every result is that item's in an accepted reply, and that a write
+  sends only its items, in order, each request once.
 - `LeanS7/BatchLoopAssurance.lean`: the batching loop with the client's planners fits every batch in the negotiated PDU.
 - `LeanS7/BatchEncoderAssurance.lean`: actual multi-item encoder sizes and planner correspondence.
 - `LeanS7/RetryPolicy.lean`: conservative operation-aware replay policy.

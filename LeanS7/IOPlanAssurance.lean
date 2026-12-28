@@ -15,7 +15,7 @@ including the first one that fails (`throughFirstFailure`), so they are a prefix
 plan, and the whole plan when every request succeeds. They do not cover the exchange
 itself (encoding, retransmission inside `exchangeWithRetries`, sockets).
 
-The batching loop `batchLoop` of `Client.readMultiLoop` and `Client.writeMultiLoop` sends the
+The batching loop `batchLoop` of `Client.readMulti` and `Client.writeMulti` sends the
 items in order, each in exactly one request, each request the client's planned batch of what
 is still pending (or the first pending item alone): `batchLoop_log`.
 

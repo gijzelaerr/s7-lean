@@ -84,8 +84,8 @@ stays outside this definition.
 encoders' output in order, that every reply goes through a proved decoder, and that an
 error stops the operation without a further send. The exchange every operation runs is
 done (`Exchange`, `ExchangeAssurance`), and so are whole area reads and writes
-(`AreaTransfer`, `AreaTransferAssurance`) and the connection setup (`ConnectSetup`, `ConnectSetupAssurance`); open is the encoding
-and decoding around the exchange in the multi-item, USER_DATA, upload and download operations. The batching loops `readMultiLoop` and `writeMultiLoop` are now the total
+(`AreaTransfer`, `AreaTransferAssurance`), multi-item ones (`MultiTransfer`, `MultiTransferAssurance`) and the connection setup (`ConnectSetup`, `ConnectSetupAssurance`); open is the encoding
+and decoding around the exchange in the USER_DATA, control, upload and download operations. The batching loops of `Client.readMulti` and `Client.writeMulti` are now the total
 `IOPlan.batchLoop`, with its order, coverage and PDU-fit theorems, the retry loop of
 `exchangeWithRetries` is the total `IOPlan.retryLoop` (one attempt plus at most the budget
 in reconnecting retries), and every client loop is total. About 3 PRs.
@@ -148,7 +148,7 @@ Phase 7: what is proved, and what is not and stands on named evidence instead.
 | Surface | Every python-snap7 module has a Lean model: client operations, values, tags, optimizer, DB specification, LOGO!, partner, PPI, discovery, server, SZL records | Serial ports and raw sockets (PPI, PN-DCP) are IO, outside the model |
 | Proof: codecs | 175 of 177 `decode*`/`encode*`/`parse*` codecs stated in a theorem; only `propext`, `Classical.choice` and `Quot.sound` | `encodePassword` (its XOR loops; known-answer tests) and `parseDialect` (dialect dispatch; the tag fuzzer), as COVERAGE.md lists |
 | Proof: python-snap7 parity | Every model is fuzzed against python-snap7 (or pnio-dcp) with accept-different 0 or every difference explained in COMPLETENESS.md | Fuzzing is evidence, not proof; the fuzzers run locally, not in python-snap7's CI (phase 4) |
-| Implementation: Lean client | The chunk, batching, retry and fragment loops are total, monad-generic and proved on a recording monad (`IOPlan`, `BatchLoopAssurance`), and so is the exchange every operation runs (`ExchangeAssurance`), whole area reads and writes (`AreaTransferAssurance`) and the connection setup (`ConnectSetupAssurance`) | The encoding and decoding around the exchange in the other operations, the sockets and timeouts, and that IO behaves like the recording model; covered by the emulator runs (`integration/run.py`) and the CPU 315-2 DP reports |
+| Implementation: Lean client | The chunk, batching, retry and fragment loops are total, monad-generic and proved on a recording monad (`IOPlan`, `BatchLoopAssurance`), and so is the exchange every operation runs (`ExchangeAssurance`), area and multi-item reads and writes (`AreaTransferAssurance`, `MultiTransferAssurance`) and the connection setup (`ConnectSetupAssurance`) | The encoding and decoding around the exchange in the other operations, the sockets and timeouts, and that IO behaves like the recording model; covered by the emulator runs (`integration/run.py`) and the CPU 315-2 DP reports |
 | Concurrency and faults | TLA+ models checked by TLC in CI ([tla/](../../tla/README.md)) | The models are abstractions, not refinements of the code; their counterexamples are replayed against python-snap7 once, not trace-validated |
 | Controllers | | Hardware gate H1: one CPU 315-2 DP and the lab's captures; no claim beyond them |
 

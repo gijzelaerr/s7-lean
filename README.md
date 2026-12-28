@@ -61,6 +61,7 @@ one proposition, proved by `LeanS7.coreProtocolAssurance`.
 | Response decoders | `ResponseDecoderAssurance`, `MultiResponseAssurance`, `CanonicalResponseAssurance` | Extent contracts (`decodeSetupCommunication_contract`, `decodeUploadFragment_contract`, `decodeSzl_contract`), `S7.decodeAreaRead_size`, `S7.decodeAreaReadMany_canonical` |
 | Chunking and the IO loops | `Chunking`, `MultiValidation`, `IOPlan`, `IOPlanAssurance` | `Chunking.writeSlices_complete`, `MultiValidation.counterTimer_chunk_addresses`, `IOPlan.readAreaLoop_complete`, `IOPlan.writeAreaLoop_complete` |
 | One request and its reply | `Exchange`, `ExchangeAssurance` | `Exchange.exchange_sends_once` (a write is never sent twice unless allowed), `Exchange.exchange_ok`, `Exchange.exchange_error` |
+| Multi-item reads and writes | `MultiTransfer`, `MultiTransferAssurance` | `Exchange.readMany_ok`, `Exchange.writeMany_ok` (each result is the reply's for that item), `Exchange.writeMany_sends` |
 | Connection setup | `ConnectSetup`, `ConnectSetupAssurance` | `ConnectSetup.establish_ok` (confirmed and negotiated on one fresh socket), `ConnectSetup.establish_closes` (no socket left open), `ConnectSetup.establish_sends` |
 | Whole area reads and writes | `AreaTransfer`, `AreaTransferAssurance` | `Exchange.readArea_ok` (the bytes are those of the replies to the planned requests), `Exchange.writeArea_ok`, `Exchange.writeArea_sends` |
 | Request correlation and serialization | `Correlation`, `Lifecycle`, `RetryPolicy` | `Gate.mayStart_unique`, `Gate.mayStart_after_earlier`, `Gate.submit_sequence` |
@@ -69,7 +70,7 @@ one proposition, proved by `LeanS7.coreProtocolAssurance`.
 | Standard-access DB layout | `DbLayout` | `DbLayout.layoutDb_disjoint`, `DbLayout.layoutDb_inside`, `DbLayout.layoutDb_aligned` |
 
 **Not proved:** the sockets, and the IO code that encodes requests
-and decodes replies around the exchange in operations other than area reads and writes; that the IO promise chain realizes
+and decodes replies around the exchange in the USER_DATA, control, upload and download operations; that the IO promise chain realizes
 the proved gate order (a runtime check guards it); NaN payloads of REAL and LREAL; and
 anything only a controller decides, such as field semantics, timezone and firmware
 behaviour. Those rest on the evidence below.
