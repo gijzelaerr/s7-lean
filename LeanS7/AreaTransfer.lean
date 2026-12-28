@@ -18,11 +18,6 @@ structure Session (m : Type → Type) (κ : Type) extends Link m κ where
   /-- Whether the caller accepted that a request that may change something is sent again. -/
   allowMutatingRetries : Bool
 
-/-- What a client reports for a reply it cannot take. -/
-def replyError : DecodeError → IO.Error
-  | .remoteFailure _ message => ClientError.plcRejected message
-  | error => ClientError.protocol (reprStr error)
-
 /-- One service of the PLC: its request for a PDU reference, and what the reply means. -/
 structure Service (α : Type) where
   request : UInt16 → Except S7.EncodeError ByteArray

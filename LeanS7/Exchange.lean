@@ -42,6 +42,11 @@ def retryBudgetBelow (remaining : Nat) (closed : Bool) (kind : ClientErrorKind)
       have := (retryBudgetAfter_invariants remaining n closed kind safety allow h).2.2.2.2
       omega⟩
 
+/-- What a client reports for a reply it cannot take. -/
+def replyError : DecodeError → IO.Error
+  | .remoteFailure _ message => ClientError.plcRejected message
+  | error => ClientError.protocol (reprStr error)
+
 /-- The error of a wait that met more stale replies than allowed. -/
 def tooManyStale (reference : UInt16) : IO.Error :=
   ClientError.protocol s!"too many stale S7 responses while waiting for reference {reference}"

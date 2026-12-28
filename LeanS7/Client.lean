@@ -86,6 +86,8 @@ private def remoteTsap (rack slot : Nat) : IO UInt16 := do
     throw <| ClientError.invalidInput s!"slot must be between 0 and 31, got {slot}"
   return UInt16.ofNat (0x0100 + rack * 32 + slot)
 
+/-- `ConnectSetup.establish` on the PLC's addresses; `ConnectSetupAssurance` proves what it
+    sends, when it succeeds and that a failure leaves no socket open. -/
 private def connectSession (config : ClientConfig) : IO (Transport.Connection × S7.SetupCommunication) := do
   let connectDeadline ← Transport.receiveDeadline config.connectTimeoutMs
   let calledTsap ← match config.remoteTsap with
@@ -95,30 +97,15 @@ private def connectSession (config : ClientConfig) : IO (Transport.Connection ×
     if !target.valid then
       throw <| ClientError.invalidInput
         "routing target needs 16-bit subnet ID parts and TSAP and an address of 1 to 16 bytes"
-  let connection ← Transport.connectUntil config.endpoint config.port {
+  let addresses ← Transport.resolveUntil config.endpoint config.port connectDeadline
+  ConnectSetup.establish (Transport.dial config.operationTimeoutMs) {
     destinationReference := config.destinationReference
     sourceReference := config.sourceReference
     classOption := config.classOption
     callingTsap := config.localTsap
     calledTsap
     tpduSizeExponent := config.tpduSizeExponent
-  } connectDeadline config.route
-  try
-    let reference : UInt16 := 1
-    let request ← inputOrThrow <| S7.encodeSetupCommunication reference
-    let setupDeadline := Transport.earlierReceiveDeadline connectDeadline
-      (← Transport.receiveDeadline config.operationTimeoutMs)
-    Transport.sendDataUntil connection.socket request setupDeadline
-    let response ← orThrow <| S7.decodeResponse
-      (← Transport.receiveDataUntil connection.socket setupDeadline)
-    let setup ← decodeOrThrow <| S7.decodeSetupCommunication reference response
-    orThrow <| COTP.validateDataPayloadBudget connection.tpduSizeExponent
-      setup.pduLength.toNat
-    Transport.checkReceiveDeadline connectDeadline
-    return (connection, setup)
-  catch error =>
-    Transport.close connection.socket
-    throw error
+  } config.route connectDeadline (Transport.uniqueAddresses addresses).toList
 
 def Client.connect (config : ClientConfig) : IO Client := do
   Transport.validateTimeoutMs config.connectTimeoutMs
