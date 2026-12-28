@@ -64,6 +64,7 @@ one proposition, proved by `LeanS7.coreProtocolAssurance`.
 | Multi-item reads and writes | `MultiTransfer`, `MultiTransferAssurance` | `Exchange.readMany_ok`, `Exchange.writeMany_ok` (each result is the reply's for that item), `Exchange.writeMany_sends` |
 | CPU control, clock, passwords, SZL, block lists, uploads | `ServiceTransfer`, `ServiceTransferAssurance` | `Exchange.run_ok`, `Exchange.run_sends_once` (a changing service is sent at most once), `Exchange.gather_ok`, `Exchange.upload_ok` |
 | Block downloads | `DownloadTransfer`, `DownloadTransferAssurance` | `Exchange.download_ok` (the PLC asked for and got the whole block), `Exchange.download_sends` (the block is inserted only after that) |
+| Cutting received bytes into messages | `Framing`, `FramingAssurance` | `Framing.receiveData_ok` (a message is that of consecutive frames of the stream), `Framing.receiveData_delivers` (it arrives however TCP cuts it) |
 | Connection setup | `ConnectSetup`, `ConnectSetupAssurance` | `ConnectSetup.establish_ok` (confirmed and negotiated on one fresh socket), `ConnectSetup.establish_closes` (no socket left open), `ConnectSetup.establish_sends` |
 | Whole area reads and writes | `AreaTransfer`, `AreaTransferAssurance` | `Exchange.readArea_ok` (the bytes are those of the replies to the planned requests), `Exchange.writeArea_ok`, `Exchange.writeArea_sends` |
 | Request correlation and serialization | `Correlation`, `Lifecycle`, `RetryPolicy` | `Gate.mayStart_unique`, `Gate.mayStart_after_earlier`, `Gate.submit_sequence` |
@@ -71,7 +72,7 @@ one proposition, proved by `LeanS7.coreProtocolAssurance`.
 | Tag addresses, LOGO!, partner frames | `TagAddress`, `Logo`, `Partner` | `TagAddress.parsePlc4x_renderPlc4x`, `Logo.parseVm_renderVm`, `Partner.decodeBsend_encodeBsend`, `Partner.decodeBsend_canonical` |
 | Standard-access DB layout | `DbLayout` | `DbLayout.layoutDb_disjoint`, `DbLayout.layoutDb_inside`, `DbLayout.layoutDb_aligned` |
 
-**Not proved:** the sockets, and how received bytes are cut into frames; that the IO promise chain realizes
+**Not proved:** the sockets themselves and their timeouts; that the IO promise chain realizes
 the proved gate order (a runtime check guards it); NaN payloads of REAL and LREAL; and
 anything only a controller decides, such as field semantics, timezone and firmware
 behaviour. Those rest on the evidence below.

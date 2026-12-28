@@ -5,6 +5,7 @@ import LeanS7.ClientError
 import LeanS7.TPKT
 import LeanS7.COTP
 import LeanS7.ConnectSetup
+import LeanS7.Framing
 
 namespace LeanS7.Transport
 
@@ -165,16 +166,9 @@ private def receiveSome (socket : Socket) (count : Nat) (deadline : Option Nat) 
       return data
   | .timedOut => throw <| ClientError.timeout s!"socket receive timed out after {timeoutMs} ms"
 
-private def receiveExactUntil (socket : Socket) (count : Nat) (deadline : Option Nat) : IO ByteArray := do
-  let mut result := ByteArray.empty
-  while result.size < count do
-    let some chunk ← receiveSome socket (count - result.size) deadline
-      | throw <| ClientError.disconnected
-          s!"connection closed with {count - result.size} bytes still expected"
-    if chunk.size == 0 then
-      throw <| ClientError.disconnected "socket returned an empty chunk before EOF"
-    result := result ++ chunk
-  return result
+/-- `Framing` on the bytes of this socket. -/
+private def receiveExactUntil (socket : Socket) (count : Nat) (deadline : Option Nat) : IO ByteArray :=
+  Framing.receiveExact (receiveSome socket · deadline) count
 
 def receiveExact (socket : Socket) (count : Nat) (timeoutMs : Option Nat := none) : IO ByteArray := do
   receiveExactUntil socket count (← receiveDeadline timeoutMs)
@@ -183,22 +177,8 @@ def sendFrame (socket : Socket) (payload : ByteArray) (timeoutMs : Option Nat :=
   let frame ← orThrow <| TPKT.encode { payload }
   sendBytes socket frame timeoutMs
 
-private def receiveFrameUntil (socket : Socket) (deadline : Option Nat)
-    (maxBodySize : Nat := TPKT.maxFrameSize - TPKT.headerSize)
-    (bodyLimitDetail : String := "") : IO ByteArray := do
-  let header ← receiveExactUntil socket TPKT.headerSize deadline
-  let (version, _) ← orThrow <| (Cursor.readUInt8 { data := header })
-  if version != TPKT.version then
-    throw <| ClientError.protocol s!"unsupported TPKT version {version}"
-  let cursor : Cursor := { data := header, offset := 2 }
-  let (length, _) ← orThrow cursor.readUInt16BE
-  if length.toNat < TPKT.minFrameSize then
-    throw <| ClientError.protocol s!"invalid TPKT frame length {length}"
-  if length.toNat - TPKT.headerSize > maxBodySize then
-    throw <| ClientError.protocol s!"TPKT body exceeds receive limit {maxBodySize} {bodyLimitDetail}"
-  let payload ← receiveExactUntil socket (length.toNat - TPKT.headerSize) deadline
-  let frame ← orThrow <| TPKT.decode (header ++ payload)
-  return frame.payload
+private def receiveFrameUntil (socket : Socket) (deadline : Option Nat) : IO ByteArray :=
+  Framing.receiveFrame (receiveSome socket · deadline)
 
 def receiveFrame (socket : Socket) (timeoutMs : Option Nat := none) : IO ByteArray := do
   receiveFrameUntil socket (← receiveDeadline timeoutMs)
@@ -206,26 +186,12 @@ def receiveFrame (socket : Socket) (timeoutMs : Option Nat := none) : IO ByteArr
 def sendData (socket : Socket) (payload : ByteArray) (timeoutMs : Option Nat := none) : IO Unit :=
   sendFrame socket (COTP.encodeData { payload }) timeoutMs
 
-private partial def receiveDataSegments (socket : Socket) (deadline : Option Nat)
-    (maximum maxSegments : Nat) (state : COTP.Reassembly) : IO ByteArray := do
-  if state.segments ≥ maxSegments then
-    throw <| ClientError.protocol s!"COTP reassembly exceeds segment limit {maxSegments}"
-  -- The supported class-0 DT header is exactly three bytes. Reject a declared
-  -- over-budget body before awaiting it, rather than only after decoding it.
-  let payload ← receiveFrameUntil socket deadline (maximum - state.payload.size + 3)
-    s!"COTP reassembly exceeds payload limit {maximum}"
-  let segment ← orThrow <| COTP.decodeData payload
-  let (state, complete) ← orThrow <| state.pushResourceBounded segment maximum maxSegments
-  if complete then
-    return state.payload
-  receiveDataSegments socket deadline maximum maxSegments state
-
 /-- Receive one complete TSDU using an absolute `IO.monoMsNow` deadline.
     `none` disables the deadline; callers may reuse it while discarding stale PDUs.
     A separate finite segment budget still applies to empty and tiny fragments. -/
 def receiveDataUntil (socket : Socket) (deadline : Option Nat)
     (maxPayloadSize : Nat := 65535) (maxSegments : Nat := 4096) : IO ByteArray :=
-  receiveDataSegments socket deadline maxPayloadSize maxSegments {}
+  Framing.receiveData (receiveSome socket · deadline) maxPayloadSize maxSegments
 
 def receiveData (socket : Socket) (timeoutMs : Option Nat := none)
     (maxPayloadSize : Nat := 65535) (maxSegments : Nat := 4096) : IO ByteArray := do

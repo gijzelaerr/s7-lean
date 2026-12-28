@@ -102,6 +102,10 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   data-frame reassembly, disconnect) on the bytes one client sends, with reassembly and confirmation proofs.
 - `LeanS7/SzlRecords.lean`: python-snap7's typed SZL getters (`snap7.szl`: CPU info, CPU state, CP info, order code,
   protection) with read-back, firmware-record and server-agreement proofs; not used by the client.
+- `LeanS7/Framing.lean`: cutting the bytes a socket delivers into TPKT frames and whole S7 PDUs; `Transport` runs it on
+  TCP.
+- `LeanS7/FramingAssurance.lean`: proofs that a returned PDU is that of consecutive frames of the stream, and that such
+  frames arrive however TCP cuts them.
 - `LeanS7/Transport.lean`: TCP, TPKT, and COTP IO.
 - `LeanS7/Client.lean`: client lifecycle and public operations.
 - `CliMain.lean`: read-only-by-default command-line tool; nothing imports it. `docs/CLI.md` is
