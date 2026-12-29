@@ -8,6 +8,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from multi_batching import _ack, _receive, _request, _send
 
 
@@ -97,9 +98,7 @@ def _serve(
                     last = _request(connection)
                     _check(last, pdu, [(2000, b"\x63")])
                     _reply(connection, last, b"\xff")
-            frame = _receive(connection)
-            if len(frame) < 2 or frame[1] != 0x80:
-                raise RuntimeError("provenance peer received unexpected extra write")
+            expect_close(connection, "provenance peer received unexpected extra write")
     except (OSError, RuntimeError, ValueError, IndexError, struct.error) as error:
         errors.append(error)
 

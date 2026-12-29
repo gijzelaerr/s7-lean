@@ -7,6 +7,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from multi_batching import _ack, _receive, _request, _send
 
 
@@ -46,9 +47,7 @@ def _serve(listener: socket.socket, mode: str, errors: list[Exception]) -> None:
                         int.from_bytes(setup[4:6], "big"), b"\xf0\0\0\x01\0\x01\0\xf0"
                     ),
                 )
-                frame = _receive(connection)
-                if len(frame) < 2 or frame[1] != 0x80:
-                    raise RuntimeError("successful connection did not disconnect")
+                expect_close(connection, "successful connection did not disconnect")
     except (OSError, RuntimeError, ValueError, IndexError) as error:
         errors.append(error)
 

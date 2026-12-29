@@ -8,6 +8,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from multi_batching import _ack, _receive, _request, _send
 
 
@@ -82,9 +83,7 @@ def _serve(
                         connection,
                         b"\x02\xf0\x80" + _ack(reference, bytes([function, 1]), data),
                     )
-            disconnected = _receive(connection)
-            if len(disconnected) < 2 or disconnected[1] != 0x80:
-                raise RuntimeError("unexpected operation after validation/failure")
+            expect_close(connection, "unexpected operation after validation/failure")
     except (OSError, RuntimeError, struct.error, ValueError, IndexError) as error:
         errors.append(error)
 

@@ -9,9 +9,10 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from _compat import stdout_ready
 from concurrency import _handshake
-from multi_batching import _ack, _receive, _request, _send
+from multi_batching import _ack, _request, _send
 
 
 def _check_read(request: bytes, index: int, offset: int) -> tuple[int, int]:
@@ -65,11 +66,7 @@ def _serve(
             _send(connection, b"\x02\xf0\x80" + _ack(reference, b"\x05\x01"))
             # Decode failure closes before the queued reads can acquire the gate.
             stage = "terminal protocol closure"
-            close = _receive(connection)
-            if len(close) < 2 or close[1] != 0x80:
-                raise RuntimeError(
-                    f"queued call sent after protocol failure: {close.hex()}"
-                )
+            expect_close(connection, "queued call sent after protocol failure")
         else:
             if mode == "reconnect":
                 connection.close()
@@ -108,11 +105,7 @@ def _serve(
                     )
                     offset += count
             stage = "FIFO explicit closure"
-            close = _receive(connection)
-            if len(close) < 2 or close[1] != 0x80:
-                raise RuntimeError(
-                    f"explicit close overtaken by a queued call: {close.hex()}"
-                )
+            expect_close(connection, "explicit close overtaken by a queued call")
         if connection is not None:
             # The second admitted disconnect must not send another frame.
             stage = "closed socket drain"

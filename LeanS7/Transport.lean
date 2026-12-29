@@ -261,21 +261,31 @@ def connect (endpoint : Endpoint) (port : UInt16) (request : COTP.ConnectionRequ
     (timeoutMs : Option Nat := none) : IO Connection := do
   connectUntil endpoint port request (← receiveDeadline timeoutMs)
 
-/-- Send a COTP disconnect request and shut the connection down gracefully,
-    both within one `timeoutMs` budget, then close the socket in every case.
-    With a budget, this returns in bounded time even when the peer has stopped
-    reading: whatever is still pending when the budget runs out is cancelled. -/
+/-- How long `disconnect` waits for the peer to close its side. -/
+def disconnectCloseTimeoutMs : Nat := 1000
+
+/-- Drop what the peer still sends until it closes the connection or the
+    deadline passes. -/
+private def awaitPeerClose (socket : Socket) (deadline : Nat) : IO Unit := do
+  repeat
+    if (← receiveSome socket 4096 (some deadline)).isNone then return
+
+/-- End the session by closing the TCP connection, as RFC 1006 releases one:
+    shut our sending side down, give the peer a moment to close its side, then
+    close the socket in every case. No COTP disconnect request is sent: a
+    CP 343-1 answers one with a reset and keeps the connection's resource, so
+    that after some sessions it refuses every new connection.
+    The shutdown obeys `timeoutMs`; the wait also takes at most
+    `disconnectCloseTimeoutMs`, even without a budget. With a budget, this
+    returns in bounded time even when the peer has stopped reading: whatever is
+    still pending when the budget runs out is cancelled. -/
 def disconnect (connection : Connection) (timeoutMs : Option Nat := none) : IO Unit := do
   let deadline ← receiveDeadline timeoutMs
   try
-    try
-      let frame ← orThrow <| TPKT.encode { payload := COTP.encodeDisconnectRequest {
-        destinationReference := connection.remoteReference
-        sourceReference := connection.localReference
-      } }
-      sendBytesUntil connection.socket frame deadline "COTP disconnect"
-    catch _ => pure ()
     awaitUntil deadline "socket shutdown" connection.socket.shutdown
+    let closeBy := (← IO.monoMsNow) + disconnectCloseTimeoutMs
+    let wait := awaitPeerClose connection.socket (min closeBy (deadline.getD closeBy))
+    wait.catchExceptions fun _ => pure ()
   finally
     close connection.socket
 

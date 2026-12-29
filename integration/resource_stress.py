@@ -15,6 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from _closing import expect_close
 from _compat import stdout_ready
 from multi_batching import _ack, _receive, _request, _send
 
@@ -174,9 +175,7 @@ def _reply_and_disconnect(connection: socket.socket, request: bytes) -> None:
         b"\x02\xf0\x80"
         + _ack(int.from_bytes(request[4:6], "big"), b"\x04\x01", b"\xff\x04\0\x08\x2a"),
     )
-    frame = _receive(connection)
-    if len(frame) < 2 or frame[1] != 0x80:
-        raise RuntimeError("stress successful session omitted disconnect")
+    expect_close(connection, "stress successful session omitted disconnect")
 
 
 def _serve(listener: socket.socket, errors: list[Exception], rounds: int) -> None:

@@ -38,7 +38,7 @@ checked properties behind each part are in the [completeness matrix](COMPLETENES
 - proof-carrying batch plans used by the client, including ordered partitions,
   item counts, request/response budgets, and write payload-size invariants
 - IPv4, IPv6, and hostname endpoints with configurable deadlines and TSAP routing
-- serialized requests, stale-response filtering, bounded reconnect, and COTP disconnect
+- serialized requests, stale-response filtering, bounded reconnect, and graceful disconnect
 - reconnect rejection when a smaller negotiated PDU would invalidate an
   already-planned request or transfer chunk
 - strict COTP disconnect decoding with fixed connection/disconnect request sizes
@@ -122,8 +122,8 @@ failure during connection negotiation does not trigger address fallback.
 candidates, COTP negotiation, and S7 setup. S7 setup also obeys the earlier
 `operationTimeoutMs` deadline. Failed setup closes the socket directly rather
 than starting a separately timed graceful disconnect. `disconnect` spends one
-`operationTimeoutMs` budget on the COTP disconnect request and a graceful
-shutdown, then closes the socket in every case. These are IO deadlines, not a
+`operationTimeoutMs` budget on a graceful shutdown and waits at most one second
+of it for the peer to close, then closes the socket in every case. These are IO deadlines, not a
 hard real-time guarantee.
 
 Uploads, downloads, chunked memory reads/writes, multi-item calls, SZL reads,
@@ -258,7 +258,9 @@ payloads beyond 8,191 bytes are chunked even when a larger PDU has space.
 
 Requests on a client are serialized without occupying worker threads while they
 wait. `Client.isConnected` reports lifecycle state, and `Client.disconnect`
-sends a COTP disconnect request before shutting down the socket. TSAPs, COTP
+ends the session by closing the TCP connection, as RFC 1006 does. It sends no
+COTP disconnect request: a CP 343-1 answers one with a reset and keeps the
+connection's resource, until it refuses every new connection. TSAPs, COTP
 references/class/TPDU size, deadlines, stale-response allowance, and bounded
 reconnect attempts are configurable through `ClientConfig`. The initial
 post-handshake PDU reference is configurable for deterministic correlation and

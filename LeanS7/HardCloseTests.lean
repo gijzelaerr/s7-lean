@@ -113,10 +113,47 @@ private def disconnectEndsStuckConnection : IO Unit := do
   finally
     closeAll server [client, peer]
 
+/-- `disconnect` sends nothing, no COTP disconnect request either: the peer sees
+    the end of the stream, may still send, and `disconnect` returns once the peer
+    has closed. -/
+private def disconnectOnlyClosesTcp : IO Unit := do
+  let (server, client, peer) ← stalledPair
+  try
+    let connection : Transport.Connection := {
+      socket := client, localReference := 1, remoteReference := 2, tpduSizeExponent := 10 }
+    let pending ← IO.asTask (Transport.disconnect connection (some 5000))
+    let received ← await (peer.recv? 64)
+    require received.isNone "disconnect sent bytes before closing the connection"
+    await (peer.send (ByteArray.mk #[1, 2, 3]))
+    require (!(← IO.hasFinished pending)) "disconnect did not wait for the peer to close"
+    peer.close
+    match ← IO.wait pending with
+    | .ok _ => pure ()
+    | .error error => throw error
+    IO.println "hard close: disconnect only closed the TCP connection"
+  finally
+    closeAll server [client, peer]
+
+/-- Without a budget, `disconnect` still gives up on a peer that never closes. -/
+private def disconnectLeavesOpenPeer : IO Unit := do
+  let (server, client, peer) ← stalledPair
+  try
+    let connection : Transport.Connection := {
+      socket := client, localReference := 1, remoteReference := 2, tpduSizeExponent := 10 }
+    let start ← IO.monoMsNow
+    Transport.disconnect connection
+    let elapsed ← elapsedSince start
+    require (elapsed < 5000) s!"disconnect waited {elapsed} ms for a peer that never closes"
+    IO.println s!"hard close: disconnect left a peer that never closes after {elapsed} ms"
+  finally
+    closeAll server [client, peer]
+
 def run : IO Unit := do
   boundedSendTimesOut
   closeCancelsUnboundedSend
   disconnectEndsStuckConnection
+  disconnectOnlyClosesTcp
+  disconnectLeavesOpenPeer
   IO.println "hard close tests passed"
 
 end LeanS7.HardCloseTests

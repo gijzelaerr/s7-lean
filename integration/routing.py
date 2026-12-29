@@ -12,6 +12,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from multi_batching import _ack, _receive, _request, _send
 
 EXPECTED_REQUEST = bytes(
@@ -39,7 +40,7 @@ def _serve(listener: socket.socket, errors: list[str]) -> None:
                 connection,
                 b"\x02\xf0\x80" + _ack(reference, b"\xf0\0\0\x01\0\x01\0\xf0"),
             )
-            _receive(connection)  # the client's disconnect request
+            expect_close(connection, "routed client sent more after its setup")
     except (OSError, RuntimeError, ValueError) as error:
         errors.append(str(error))
 

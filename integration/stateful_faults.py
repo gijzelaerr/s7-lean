@@ -7,8 +7,9 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close, peer_closed
 from extended_deadlines import _handshake
-from transfer_deadlines import _ack, _receive, _request, _send, _userdata
+from transfer_deadlines import _ack, _request, _send, _userdata
 
 
 def _serve(
@@ -55,14 +56,13 @@ def _serve(
                         response = response[:16] + b"\x02" + response[17:]
                 _send(connection, b"\x02\xf0\x80" + response)
                 if index == phase:
-                    frame = _receive(connection)
                     if (
-                        frame[:3] == b"\x02\xf0\x80"
-                        and operation.startswith("upload")
+                        operation.startswith("upload")
                         and 0 < index < 5
+                        and not peer_closed(connection)
                     ):
                         # A validated upload ID permits exactly one cleanup request.
-                        cleanup = frame[3:]
+                        cleanup = _request(connection)
                         if cleanup[10] != 0x1F:
                             raise RuntimeError("faulted upload continued transferring")
                         _send(
@@ -70,9 +70,7 @@ def _serve(
                             b"\x02\xf0\x80"
                             + _ack(int.from_bytes(cleanup[4:6], "big"), b"\x1f"),
                         )
-                        frame = _receive(connection)
-                    if len(frame) < 2 or frame[1] != 0x80:
-                        raise RuntimeError("faulted conversation did not disconnect")
+                    expect_close(connection, "faulted conversation did not disconnect")
                     return
     except (OSError, RuntimeError, ValueError, IndexError) as error:
         errors.append(error)

@@ -8,6 +8,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
 from concurrency import _handshake
 from multi_batching import _request, _send
 
@@ -33,24 +34,9 @@ def _reply(
 
 
 def _closed(connection: socket.socket) -> None:
-    """Permit clean EOF/reset or one exact classic disconnect request."""
-    incoming = bytearray()
-    while True:
-        try:
-            chunk = connection.recv(32)
-        except ConnectionResetError:
-            chunk = b""
-        if not chunk:
-            break
-        incoming.extend(chunk)
-        if len(incoming) > 11:
-            raise RuntimeError(
-                "USER_DATA client sent extra traffic after completion/rejection"
-            )
-    if incoming and incoming != bytes.fromhex("0300000b06800001000100"):
-        raise RuntimeError(
-            f"USER_DATA client sent invalid closing traffic: {incoming.hex()}"
-        )
+    expect_close(
+        connection, "USER_DATA client sent extra traffic after completion/rejection"
+    )
 
 
 def _check_request(

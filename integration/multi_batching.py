@@ -8,6 +8,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from _closing import expect_close
+
 
 def _exact(connection: socket.socket, size: int) -> bytes:
     result = bytearray()
@@ -174,9 +176,7 @@ def _serve(
                     raise RuntimeError(
                         "multi-batching fixture did not exercise multiple boundaries"
                     )
-            disconnected = _receive(connection)
-            if len(disconnected) < 2 or disconnected[1] != 0x80:
-                raise RuntimeError("multi-batching client did not disconnect")
+            expect_close(connection, "multi-batching client did not disconnect")
     except (OSError, RuntimeError, struct.error, ValueError, IndexError) as error:
         errors.append(error)
 
