@@ -82,6 +82,13 @@ Reads one request per line from stdin (`-` stands for empty hex) and prints one 
   dtparse HEX                  -> accept AREA DB OFFSET  (parse_address on the UTF-8 text HEX)
   wholeblock HEX               -> accept FLAGS LANGUAGE SUBTYPE NUMBER LOAD MC7 LOCAL SBB CODEDATE INTERFACEDATE
                                   AUTHORHEX FAMILYHEX NAMEHEX  (get_pg_block_info; a date YEAR/MONTH/DAY)
+  readsplit PDU WORDLEN START SIZE -> accept START:COUNT ...  (the requests of Client.read_area)
+  writesplit PDU WORDLEN START DATAHEX -> accept START:HEX ...  (those of Client.write_area)
+  parallel PDU                 -> accept N  (requests read_multi_vars has under way together)
+  gather SEQUENCE,... REPLY,...|- -> accept PLACE:N ... | accept raises USABLE  (matching parallel replies;
+                                  REPLY ok:SEQUENCE:N, refused:SEQUENCE or short)
+  szlids HEX                   -> accept HEX  (szl_list_ids)
+  partitions HEX               -> accept NUMBER:USAGE:OB ...  (parse_process_image_partitions_szl)
   rowset DATAHEX DBOFFSET LAYOUTOFFSET INDEXHEX TYPEHEX VALUE -> accept DATAHEX  (Row.set_value on the DB's bytes;
                                   VALUE bool:0|1, int:N, float:REALBITS|x:LREALBITS, text:POINT,...|-, date:Y:M:D,
                                   moment:Y:M:D:H:MI:S:US or span:MICROSECONDS)
@@ -425,6 +432,27 @@ private def runHelpers (parts : List String) : Option String :=
     pure (verdict ([i.flags.toNat, i.language.toNat, i.subType.toNat, i.number, i.loadSize, i.mc7Size, i.localData,
       i.sbbLength].map toString ++ [date i.codeDate, date i.interfaceDate, bytesHex i.author, bytesHex i.family,
       bytesHex i.name]))
+  | ["readsplit", pdu, wl, start, size] => do
+    let requests ← ClientRequests.readRequests (← pdu.toNat?) (← wordLen wl) (← start.toNat?) (← size.toNat?)
+    pure (verdict (requests.map fun (start, count) => s!"{start}:{count}"))
+  | ["writesplit", pdu, wl, start, data] => do
+    let requests ← ClientRequests.writeRequests (← pdu.toNat?) (← wordLen wl) (← start.toNat?) (← fromHex data).toList
+    pure (verdict (requests.map fun (start, part) => s!"{start}:{bytesHex part}"))
+  | ["parallel", pdu] => do pure (verdict [toString (ClientRequests.maxParallel (← pdu.toNat?))])
+  | ["gather", pending, replies] => do
+    let pending ← (pending.splitOn ",").mapM String.toNat?
+    let reply (text : String) : Option (ClientRequests.Reply Nat) := match text.splitOn ":" with
+      | ["ok", s, n] => do pure (.ok (← s.toNat?) (← n.toNat?))
+      | ["refused", s] => do pure (.refused (← s.toNat?))
+      | ["short"] => some .short
+      | _ => none
+    let replies ← if replies == "-" then some [] else (replies.splitOn ",").mapM reply
+    pure <| match ClientRequests.gather [] false (pending.zip (List.range pending.length)) replies with
+      | .replies results => verdict (results.map fun (place, n) => s!"{place}:{n}")
+      | .raises usable => s!"accept raises {usable}"
+  | ["szlids", hex] => do pure (verdict [bytesHex (← ClientRequests.szlListIds (← fromHex hex).toList)])
+  | ["partitions", hex] => do
+    pure (verdict ((← ClientRequests.partitions (← fromHex hex).toList).map fun (n, usage, ob) => s!"{n}:{usage}:{ob}"))
   | ["rowset", data, dbOffset, layoutOffset, index, type, value] => do
     pure (verdict [bytesHex (← RowWrite.setValue (← fromHex data).toList (← dbOffset.toNat?) (← layoutOffset.toNat?)
       (← textOf index) (← textOf type) (← rowValue value))])

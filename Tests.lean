@@ -1288,10 +1288,22 @@ def testRowWrite : IO Unit := do
   check (set "0" "STRING[2]" (.text [65, 66]) == some [0, 0, 2, 2, 65, 66]) "STRING written to a row"
   check (set "0" "STRING[2]" (.text [65, 66, 67]) == none) "long STRING accepted"
   check (set "0" "DATE" (.date 1990 1 3) == some [0, 0, 0, 2, 0xFF, 0]) "DATE written to a row"
-  check (set "0" "TIME" (.text ("-0:0:0:1.5".toList.map Char.toNat)) == some [0, 0, 0xFF, 0xFF, 0xFC, 0x13]) "TIME text"
+  check (set "0" "TIME" (.text ("-0:0:0:1.5".toList.map Char.toNat)) == some [0, 0, 0xFF, 0xFF, 0xFA, 0x24]) "TIME text"
   check (RowWrite.ordinal 2026 12 30 == 739980 && RowWrite.weekday 2026 12 30 == 4) "day number of a date"
   check (RowWrite.writeRange [0, 1, 2, 3, 4, 5] 1 4 2 == (3, [3, 4])) "writable part of a row"
   check (RowWrite.tableWrites [0, 1, 2, 3, 4, 5] 0 2 1 [['a'], ['a']] == [(4, [4])]) "rows with the same key"
+
+def testClientRequests : IO Unit := do
+  check (ClientRequests.readRequests 240 .word 10 250 == some [(10, 111), (232, 111), (454, 28)]) "long WORD read"
+  check (ClientRequests.readRequests 240 .timer 0 112 == some [(0, 111), (111, 1)]) "long timer read"
+  check (ClientRequests.readRequests 23 .byte 0 1 == none) "read in a PDU too small"
+  check (ClientRequests.writeRequests 39 .word 4 [1, 2, 3, 4, 5, 6] == some [(4, [1, 2, 3, 4]), (8, [5, 6])]) "long write"
+  check (ClientRequests.writeRequests 240 .word 0 [1, 2, 3] == none) "write of half a WORD accepted"
+  let gather := ClientRequests.gather (α := Char) [] false [(7, 0), (8, 1)]
+  check (gather [.ok 8 'b', .ok 3 'x', .ok 7 'a'] == .replies [(1, 'b'), (0, 'a')]) "parallel replies out of order"
+  check (gather [.refused 7, .ok 8 'b'] == .raises true && gather [.ok 8 'b'] == .raises false) "failed parallel replies"
+  check (ClientRequests.szlListIds [0, 2, 0, 1, 0, 0x11, 9] == some [0, 0x11]) "SZL IDs"
+  check (ClientRequests.partitions [0, 4, 0, 1, 1, 0xC0, 61, 0] == some [(1, 0xC0, 61)]) "process image partitions"
 
 def testServerEvents : IO Unit := do
   let spec : List UInt8 := [0x12, 0x0A, 0x10, 0x02, 0x00, 0x02, 0x00, 0x01, 0x84, 0x00, 0x00, 0x10]
@@ -1400,6 +1412,7 @@ def main : IO Unit := do
   testWholeBlock
   testTagLoad
   testRowWrite
+  testClientRequests
   testServerEvents
   testPartner
   testPpi

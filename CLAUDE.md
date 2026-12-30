@@ -116,6 +116,8 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   elements, with proofs of what a list of tags loads as; not used by the client.
 - `LeanS7/RowWrite.lean`: python-snap7's `Row.set_value`, `Row.write`, `Row.read` and `DB` table writes, with read-back and
   kept-bytes proofs; not used by the client.
+- `LeanS7/ClientRequests.lean`: how python-snap7's client splits long transfers and matches parallel replies, and its SZL ID
+  and process image partition lists, with coverage, PDU-fit and matching proofs; not used by the client.
 - `LeanS7/ServerEvents.lean`: what python-snap7's server reports for requests, its event queue, registered and locked
   areas, settings and client limit, with proofs that nothing changes unreported; not used by the client.
 - `LeanS7/Framing.lean`: cutting the bytes a socket delivers into TPKT frames and whole S7 PDUs; `Transport` runs it on
