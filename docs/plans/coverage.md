@@ -9,6 +9,11 @@ loop is total with its order and bound theorems, the port corpus holds every ora
 receive. "Where s7-lean stands" below keeps the starting estimate; "The boundary" at the end
 names what is not proved. The baseline was s7-lean d3ceda7 and python-snap7 e3b8911.
 
+Re-checked on 2026-12-30 against python-snap7 01f5daf: every model still agreed with it, and the
+parts that had no model got one (`RateLimiter`, `DataTypes`, `WholeBlock`, `TagLoad`, `RowWrite`,
+`ServerEvents`, `ClientRequests`). What python-snap7 leaves without effect, such as its force-table read, which always
+gives an empty list, has none.
+
 This plan follows s7commplus-lean's `docs/plans/coverage.md`, which took s7commplus-lean
 to full coverage of the Python s7commplus package. It widens the
 [completeness contract](../COMPLETENESS.md), whose scope leaves python-snap7 parity and
@@ -69,6 +74,8 @@ stays outside this definition.
 | Discovery (`discovery.py`, PN-DCP) | Done: `Discovery` DCP frames and blocks with round-trip and canonical theorems, the Identify request pnio-dcp sends, strict Identify responses and python-snap7\'s `Device`; fuzzed against pnio-dcp | Identify request and response codecs with round-trip and canonical theorems; raw-socket IO stays a trust boundary | 2 PRs |
 | Server (`snap7/server`) | Done: `Server` setup, read var, write var, USER_DATA, PLC control, upload and download with read-after-write, isolation, framing, reply and download theorems, and `ServerSession` (COTP connection, reassembly, disconnect); fuzzed against `Server._process_request` in whole conversations and `_handle_client` on whole byte streams | A pure job handler: decode each request, answer from registered areas and CPU state; prove every reply is accepted by the client's decoders and a read returns what the last write stored | 4 PRs |
 | `rate_limiter.py`, `datatypes.py`, `get_pg_block_info`, the tag loaders (`load_csv`, `load_json`, `from_browse`, `load_tia_xml`) | Done: `RateLimiter`, `DataTypes`, `WholeBlock`, `TagLoad`, each fuzzed against python-snap7 with no difference | | done |
+| `Row.set_value`, `Row.write`, `Row.read` and `DB` (`util/db.py`); server events, area locks, settings and client limit (`snap7/server`) | Done: `RowWrite`, `ServerEvents`, fuzzed against python-snap7 with no difference | | done |
+| Splitting long reads and writes, parallel reads, SZL ID list and process image partitions (`client.py`, `client_base.py`, `szl.py`) | Done: `ClientRequests`, fuzzed against python-snap7 with no difference | | done |
 | `AsyncClient` and the `as_*` callbacks | `Correlation.Gate` models serialization | TLA+, below | see TLA+ |
 
 ## Gaps: proofs missing in existing modules

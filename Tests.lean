@@ -1278,6 +1278,48 @@ def testServer : IO Unit := do
   check ((Server.session now s (cr ++ Server.tpkt [6, 0x80, 0, 0, 0, 1, 0])).1 == cc ++ Server.dcBytes ⟨0x1234, 9, none, none⟩)
     "server session confirms a disconnect"
 
+def testRowWrite : IO Unit := do
+  let set (index type : String) (value : RowWrite.Value) := RowWrite.setValue [0, 0, 0, 0, 0xFF, 0] 2 0 index.toList type.toList value
+  check (set "0" "int" (.int (-2)) == some [0, 0, 0xFF, 0xFE, 0xFF, 0]) "INT written to a row"
+  check (set "2.3" "BOOL" (.bool false) == some [0, 0, 0, 0, 0xF7, 0]) "BOOL written to a row"
+  check (set "2.8" "BOOL" (.bool true) == none) "bit 8 accepted"
+  check (set "3" "INT" (.int 1) == none) "value past the end of the DB accepted"
+  check (set "0" "INT" (.int 32768) == none) "INT out of range accepted"
+  check (set "0" "STRING[2]" (.text [65, 66]) == some [0, 0, 2, 2, 65, 66]) "STRING written to a row"
+  check (set "0" "STRING[2]" (.text [65, 66, 67]) == none) "long STRING accepted"
+  check (set "0" "DATE" (.date 1990 1 3) == some [0, 0, 0, 2, 0xFF, 0]) "DATE written to a row"
+  check (set "0" "TIME" (.text ("-0:0:0:1.5".toList.map Char.toNat)) == some [0, 0, 0xFF, 0xFF, 0xFA, 0x24]) "TIME text"
+  check (RowWrite.ordinal 2026 12 30 == 739980 && RowWrite.weekday 2026 12 30 == 4) "day number of a date"
+  check (RowWrite.writeRange [0, 1, 2, 3, 4, 5] 1 4 2 == (3, [3, 4])) "writable part of a row"
+  check (RowWrite.tableWrites [0, 1, 2, 3, 4, 5] 0 2 1 [['a'], ['a']] == [(4, [4])]) "rows with the same key"
+
+def testClientRequests : IO Unit := do
+  check (ClientRequests.readRequests 240 .word 10 250 == some [(10, 111), (232, 111), (454, 28)]) "long WORD read"
+  check (ClientRequests.readRequests 240 .timer 0 112 == some [(0, 111), (111, 1)]) "long timer read"
+  check (ClientRequests.readRequests 23 .byte 0 1 == none) "read in a PDU too small"
+  check (ClientRequests.writeRequests 39 .word 4 [1, 2, 3, 4, 5, 6] == some [(4, [1, 2, 3, 4]), (8, [5, 6])]) "long write"
+  check (ClientRequests.writeRequests 240 .word 0 [1, 2, 3] == none) "write of half a WORD accepted"
+  let gather := ClientRequests.gather (α := Char) [] false [(7, 0), (8, 1)]
+  check (gather [.ok 8 'b', .ok 3 'x', .ok 7 'a'] == .replies [(1, 'b'), (0, 'a')]) "parallel replies out of order"
+  check (gather [.refused 7, .ok 8 'b'] == .raises true && gather [.ok 8 'b'] == .raises false) "failed parallel replies"
+  check (ClientRequests.szlListIds [0, 2, 0, 1, 0, 0x11, 9] == some [0, 0x11]) "SZL IDs"
+  check (ClientRequests.partitions [0, 4, 0, 1, 1, 0xC0, 61, 0] == some [(1, 0xC0, 61)]) "process image partitions"
+
+def testServerEvents : IO Unit := do
+  let spec : List UInt8 := [0x12, 0x0A, 0x10, 0x02, 0x00, 0x02, 0x00, 0x01, 0x84, 0x00, 0x00, 0x10]
+  let write : List UInt8 := [0x32, 0x01, 0, 0, 0, 1, 0, 14, 0, 6, 0x05, 0x01] ++ spec ++ [0x00, 0x04, 0x00, 0x10, 0xAA, 0xBB]
+  let read : List UInt8 := [0x32, 0x01, 0, 0, 0, 2, 0, 14, 0, 0, 0x04, 0x01] ++ spec
+  let s : Server.State := { cpu := 4, mem := [⟨0x84, 1, [1, 2, 3, 4], false⟩] }
+  check (Server.pduEvents s write == [⟨0x40000, 5, 1, 2, 2⟩]) "write event"
+  check (Server.pduEvents s read == [⟨0x20000, 5, 1, 2, 2⟩]) "read event"
+  check (Server.pduEvents { cpu := 4, mem := [] } write == []) "write event for a DB that is not there"
+  let areas : Server.Areas := { memory := s.mem }
+  let (first, locked) := areas.lock (0x84, 1)
+  check (first == .locked && (locked.lock (0x84, 1)).1 == .waits) "area locked twice"
+  check (((locked.unlock (0x84, 1)).lock (0x84, 1)).1 == .locked) "area not unlocked"
+  check ((areas.lock (0x84, 2)).1 == .notRegistered) "area that is not registered locked"
+  check ((Server.arrive 1 1).1 == { code := 0x20 }) "client past the limit taken"
+
 def testPartner : IO Unit := do
   let hexByte (b : UInt8) : String :=
     let digits := Nat.toDigits 16 b.toNat
@@ -1369,6 +1411,9 @@ def main : IO Unit := do
   testDataTypes
   testWholeBlock
   testTagLoad
+  testRowWrite
+  testClientRequests
+  testServerEvents
   testPartner
   testPpi
   testDiscovery
