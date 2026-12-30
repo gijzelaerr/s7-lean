@@ -82,6 +82,20 @@ Reads one request per line from stdin (`-` stands for empty hex) and prints one 
   dtparse HEX                  -> accept AREA DB OFFSET  (parse_address on the UTF-8 text HEX)
   wholeblock HEX               -> accept FLAGS LANGUAGE SUBTYPE NUMBER LOAD MC7 LOCAL SBB CODEDATE INTERFACEDATE
                                   AUTHORHEX FAMILYHEX NAMEHEX  (get_pg_block_info; a date YEAR/MONTH/DAY)
+  rowset DATAHEX DBOFFSET LAYOUTOFFSET INDEXHEX TYPEHEX VALUE -> accept DATAHEX  (Row.set_value on the DB's bytes;
+                                  VALUE bool:0|1, int:N, float:REALBITS|x:LREALBITS, text:POINT,...|-, date:Y:M:D,
+                                  moment:Y:M:D:H:MI:S:US or span:MICROSECONDS)
+  rowwrite DATAHEX DBOFFSET ROWSIZE ROWOFFSET -> accept START HEX  (what Row.write sends to the PLC)
+  rowread DATAHEX DBOFFSET HEX -> accept DATAHEX  (Row.read and DB.read when the PLC answers HEX)
+  timetext MILLISECONDS -> accept TEXTHEX  (get_time's text)
+  spantext MICROSECONDS -> accept TEXTHEX  (Python's str of a timedelta under a day)
+  tablewrite DATAHEX DBOFFSET ROWSIZE ROWOFFSET KEYHEX,...|- -> accept START:HEX ...  (what DB.write sends)
+  serverevents CPU CLOCK AREAS HEX -> accept EVENT ...  (the events python-snap7's server reports for a
+                                  serversession; EVENT CODE:AREA:DB:START:SIZE)
+  serverapi CALL ...           -> accept ANSWER ... AREAS  (what the application calls on the server: register.CODE.
+                                  INDEX.RO.DATAHEX, unregister.CODE.INDEX, lock.CODE.INDEX, unlock.CODE.INDEX, emit.CODE,
+                                  pick, clear, set.PARAMETER.VALUE, get.PARAMETER, cpu.STATUS, text.CODE, sender.IPHEX;
+                                  ANSWER ok, error, waits, none, a number or the text's hex)
   tagscsv ROW ...              -> accept TAG ...  (load_csv; ROW TAGHEX:DBHEX:OFFSETHEX:TYPEHEX[:BITHEX]; TAG
                                   NAMEHEX:DB:OFFSET:TYPEHEX:BIT:COUNT:LID:CRC)
   tagsjson ITEM ...            -> accept TAG ...  (load_json; ITEM NAMEHEX:DB:OFFSET:TYPEHEX[:BIT], a number as
@@ -274,18 +288,18 @@ private def runEncode (parts : List String) : String :=
     | _, _, _, _ => "reject"
   | _ => "reject"
 
+private def textOf (hex : String) : Option (List Char) :=
+  ((fromHex hex).bind String.fromUTF8?).map String.toList
+
+private def textHex (text : List Char) : String :=
+  if text.isEmpty then "-" else toHex (String.ofList text).toUTF8
+
 private def wordLen (code : String) : Option DataTypes.WordLen :=
   [.bit, .byte, .char, .word, .int, .dword, .dint, .real, .counter, .timer, .counter200, .timer200].find?
     fun w => toString w.code == code
 
 private def intList (text : String) : Option (List Int) :=
   if text == "-" then some [] else (text.splitOn ",").mapM String.toInt?
-
-private def textOf (hex : String) : Option (List Char) :=
-  ((fromHex hex).bind String.fromUTF8?).map String.toList
-
-private def textHex (text : List Char) : String :=
-  if text.isEmpty then "-" else toHex (String.ofList text).toUTF8
 
 private def loadedText (tags : Option (List TagLoad.LoadedTag)) : String :=
   match tags with
@@ -309,6 +323,77 @@ private partial def elements : Nat → List String → Option (List TagLoad.Elem
     let (siblings, rest) ← elements n rest
     pure (.mk (← textOf tag) attributes (← textOf text) children :: siblings, rest)
   | _ + 1, [] => none
+
+private def parseArea (text : String) : Option Server.Area :=
+  match text.splitOn "." with
+  | [code, index, ro, dataHex] => do
+    pure ⟨UInt8.ofNat (← code.toNat?), ← index.toNat?, (← fromHex dataHex).toList, ro == "1"⟩
+  | _ => none
+
+private def parseAreas (text : String) : Option Server.Memory :=
+  if text == "-" then some [] else (text.splitOn ",").mapM parseArea
+
+private def showAreas (m : Server.Memory) : String :=
+  if m.isEmpty then "-" else ",".intercalate (m.map fun a =>
+    s!"{a.code.toNat}.{a.index}.{if a.readOnly then 1 else 0}.{bytesHex a.data}")
+
+private def parseClock (text : String) : Option Server.Clock :=
+  match (text.splitOn ".").mapM String.toNat? with
+  | some [y, mo, d, h, mi, s, ms, wd] => some ⟨y, mo, d, h, mi, s, ms, wd⟩
+  | _ => none
+
+private structure ServerApi where
+  areas : Server.Areas := { memory := [] }
+  events : List Nat := []
+  settings : Server.Settings := {}
+  answers : List String := []
+
+/-- One call of the application on the server, for `serverapi`. -/
+private def serverCall (s : ServerApi) (call : String) : Option ServerApi := do
+  let answer (s : ServerApi) (text : String) : ServerApi := { s with answers := s.answers ++ [text] }
+  let key (code index : String) : Option Server.Key := do pure (UInt8.ofNat (← code.toNat?), ← index.toNat?)
+  match call.splitOn "." with
+  | ["register", code, index, ro, data] =>
+    pure (answer { s with areas := s.areas.register (← parseArea s!"{code}.{index}.{ro}.{data}") } "ok")
+  | ["unregister", code, index] => pure (answer { s with areas := s.areas.unregister (← key code index) } "ok")
+  | ["lock", code, index] =>
+    let (result, areas) := s.areas.lock (← key code index)
+    pure (answer { s with areas } (match result with
+      | .locked => "ok" | .waits => "waits" | .notRegistered => "error"))
+  | ["unlock", code, index] => pure (answer { s with areas := s.areas.unlock (← key code index) } "ok")
+  | ["emit", code] => pure (answer { s with events := Server.enqueue Server.queueCapacity s.events (← code.toNat?) } "ok")
+  | ["pick"] =>
+    let (event, events) := Server.pick s.events
+    pure (answer { s with events } (match event with | some e => toString e | none => "none"))
+  | ["clear"] => pure (answer { s with events := [] } "ok")
+  | ["set", parameter, value] =>
+    match s.settings.set (← parameter.toNat?) (← value.toInt?) with
+    | some settings => pure (answer { s with settings } "ok")
+    | none => pure (answer s "error")
+  | ["get", parameter] =>
+    pure (answer s (match s.settings.get (← parameter.toNat?) with | some v => toString v | none => "error"))
+  | ["cpu", status] =>
+    pure (answer s (match Server.setCpuStatus (← status.toInt?) with | some v => toString v.toNat | none => "error"))
+  | ["text", code] => pure (answer s (textHex (Server.eventText (← code.toNat?)).toList))
+  | ["sender", hex] =>
+    match (← fromHex hex).toList with
+    | [a, b, c, d] => pure (answer s (toString (Server.eventSender a b c d)))
+    | _ => none
+  | _ => none
+
+private def rowValue (text : String) : Option RowWrite.Value :=
+  match text.splitOn ":" with
+  | ["bool", b] => some (.bool (b == "1"))
+  | ["int", i] => (i.toInt?).map .int
+  | ["float", single, double] => do
+    pure (.float (← if single == "x" then some none else (single.toNat?).map some) (← double.toNat?))
+  | ["text", points] => do
+    pure (.text (← if points == "-" then some [] else (points.splitOn ",").mapM String.toNat?))
+  | ["date", y, m, d] => do pure (.date (← y.toNat?) (← m.toNat?) (← d.toNat?))
+  | ["moment", y, mo, d, h, mi, s, us] => do
+    pure (.moment ⟨← y.toNat?, ← mo.toNat?, ← d.toNat?, ← h.toNat?, ← mi.toNat?, ← s.toNat?, ← us.toNat?⟩)
+  | ["span", us] => (us.toInt?).map .span
+  | _ => none
 
 /-- The kinds for python-snap7's rate limiter, low-level data types, whole blocks and tag lists. -/
 private def runHelpers (parts : List String) : Option String :=
@@ -340,6 +425,28 @@ private def runHelpers (parts : List String) : Option String :=
     pure (verdict ([i.flags.toNat, i.language.toNat, i.subType.toNat, i.number, i.loadSize, i.mc7Size, i.localData,
       i.sbbLength].map toString ++ [date i.codeDate, date i.interfaceDate, bytesHex i.author, bytesHex i.family,
       bytesHex i.name]))
+  | ["rowset", data, dbOffset, layoutOffset, index, type, value] => do
+    pure (verdict [bytesHex (← RowWrite.setValue (← fromHex data).toList (← dbOffset.toNat?) (← layoutOffset.toNat?)
+      (← textOf index) (← textOf type) (← rowValue value))])
+  | ["rowwrite", data, dbOffset, rowSize, rowOffset] => do
+    let (start, bytes) := RowWrite.writeRange (← fromHex data).toList (← dbOffset.toNat?) (← rowSize.toNat?)
+      (← rowOffset.toNat?)
+    pure (verdict [toString start, bytesHex bytes])
+  | ["rowread", data, dbOffset, read] => do
+    pure (verdict [bytesHex (← RowWrite.readRow (← fromHex data).toList (← dbOffset.toNat?) (← fromHex read).toList)])
+  | ["timetext", ms] => do pure (verdict [textHex (RowWrite.timeText (← ms.toInt?))])
+  | ["spantext", us] => do pure (verdict [textHex (RowWrite.spanText (← us.toNat?))])
+  | ["tablewrite", data, dbOffset, rowSize, rowOffset, keys] => do
+    let keys ← if keys == "-" then some [] else (keys.splitOn ",").mapM textOf
+    pure (verdict ((RowWrite.tableWrites (← fromHex data).toList (← dbOffset.toNat?) (← rowSize.toNat?)
+      (← rowOffset.toNat?) keys).map fun (start, bytes) => s!"{start}:{bytesHex bytes}"))
+  | ["serverevents", cpu, clock, areas, hex] => do
+    let state : Server.State := { cpu := UInt8.ofNat (← cpu.toNat?), mem := ← parseAreas areas }
+    pure (verdict ((Server.sessionEvents (← parseClock clock) state (← fromHex hex).toList).map fun e =>
+      s!"{e.code}:{e.area}:{e.index}:{e.start}:{e.size}"))
+  | "serverapi" :: calls => do
+    let s ← calls.foldlM serverCall {}
+    pure (verdict (s.answers ++ [showAreas s.areas.memory]))
   | "tagscsv" :: rows => do
     let rows ← rows.mapM fun row => do
       match ← (row.splitOn ":").mapM textOf with
@@ -640,22 +747,8 @@ private def run (line : String) : String :=
       | .error _ => "reject"
     | _, _, _ => "reject"
   | ["serverjob", cpuText, clockText, areas, hex] =>
-    let parseArea (text : String) : Option Server.Area :=
-      match text.splitOn "." with
-      | [code, index, ro, dataHex] => do
-        let c ← code.toNat?
-        let i ← index.toNat?
-        let d ← payload dataHex
-        pure ⟨UInt8.ofNat c, i, d.toList, ro == "1"⟩
-      | _ => none
-    let showAreas (m : Server.Memory) : String :=
-      if m.isEmpty then "-" else ",".intercalate (m.map fun a =>
-        s!"{a.code.toNat}.{a.index}.{if a.readOnly then 1 else 0}.{bytesHex a.data}")
-    let clock : Option Server.Clock :=
-      match (clockText.splitOn ".").mapM String.toNat? with
-      | some [y, mo, d, h, mi, s, ms, wd] => some ⟨y, mo, d, h, mi, s, ms, wd⟩
-      | _ => none
-    match (if areas == "-" then some [] else (areas.splitOn ",").mapM parseArea),
+    let clock := parseClock clockText
+    match parseAreas areas,
         (hex.splitOn ",").mapM fun h => if h == "-" then some ByteArray.empty else payload h,
         cpuText.toNat?, clock with
     | some m, some pdus, some cpu, some now =>
@@ -666,22 +759,8 @@ private def run (line : String) : String :=
       verdict [";".intercalate sent, toString s.cpu.toNat, showAreas s.mem]
     | _, _, _, _ => "reject"
   | ["serversession", cpuText, clockText, areas, hex] =>
-    let parseArea (text : String) : Option Server.Area :=
-      match text.splitOn "." with
-      | [code, index, ro, dataHex] => do
-        let c ← code.toNat?
-        let i ← index.toNat?
-        let d ← payload dataHex
-        pure ⟨UInt8.ofNat c, i, d.toList, ro == "1"⟩
-      | _ => none
-    let showAreas (m : Server.Memory) : String :=
-      if m.isEmpty then "-" else ",".intercalate (m.map fun a =>
-        s!"{a.code.toNat}.{a.index}.{if a.readOnly then 1 else 0}.{bytesHex a.data}")
-    let clock : Option Server.Clock :=
-      match (clockText.splitOn ".").mapM String.toNat? with
-      | some [y, mo, d, h, mi, s, ms, wd] => some ⟨y, mo, d, h, mi, s, ms, wd⟩
-      | _ => none
-    match (if areas == "-" then some [] else (areas.splitOn ",").mapM parseArea), payload hex,
+    let clock := parseClock clockText
+    match parseAreas areas, payload hex,
         cpuText.toNat?, clock with
     | some m, some stream, some cpu, some now =>
       let (out, s) := Server.session now { cpu := UInt8.ofNat cpu, mem := m } stream.toList
