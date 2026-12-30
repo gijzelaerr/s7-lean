@@ -72,6 +72,23 @@ Reads one request per line from stdin (`-` stands for empty hex) and prints one 
   optimize GAP BLOCK PDU MAX ITEMS -> accept PACKET ...
                                   (python-snap7's read optimizer; ITEMS `A.D.O.B.L,...` or `-`, item index =
                                   position; PACKET `/`-separated blocks `AREA.DB.START.LENGTH.INDEX+INDEX...`)
+  ratelimit PERIOD ALGORITHM BLOCKS START TIME,TIME,... -> accept DELAY,DELAY,...
+                                  (python-snap7's RequestRateLimiter, times in ticks and PERIOD ticks a request;
+                                  ALGORITHM fixed or the token bucket's burst, BLOCKS 1 or 0, DELAY `x` for a
+                                  request refused)
+  dtaddress AREA DB START WORDLEN COUNT -> accept HEX  (S7DataTypes.encode_address; AREA and WORDLEN the codes)
+  dtencode WORDLEN VALUE,...   -> accept HEX  (encode_s7_data; a REAL as its bits)
+  dtdecode WORDLEN COUNT HEX   -> accept VALUE,...  (decode_s7_data)
+  dtparse HEX                  -> accept AREA DB OFFSET  (parse_address on the UTF-8 text HEX)
+  wholeblock HEX               -> accept FLAGS LANGUAGE SUBTYPE NUMBER LOAD MC7 LOCAL SBB CODEDATE INTERFACEDATE
+                                  AUTHORHEX FAMILYHEX NAMEHEX  (get_pg_block_info; a date YEAR/MONTH/DAY)
+  tagscsv ROW ...              -> accept TAG ...  (load_csv; ROW TAGHEX:DBHEX:OFFSETHEX:TYPEHEX[:BITHEX]; TAG
+                                  NAMEHEX:DB:OFFSET:TYPEHEX:BIT:COUNT:LID:CRC)
+  tagsjson ITEM ...            -> accept TAG ...  (load_json; ITEM NAMEHEX:DB:OFFSET:TYPEHEX[:BIT], a number as
+                                  `#N` and a string as its hex)
+  tagsbrowse VARIABLE ...      -> accept TAG ...  (from_browse; VARIABLE NAMEHEX:LID:CRC:DB:OFFSET:TYPEHEX:COUNT)
+  tagsxml ELEMENT ...          -> accept TAG ...  (load_tia_xml; the elements in document order, each
+                                  TAGHEX:TEXTHEX:CHILDREN[:KEYHEX=VALUEHEX...])
 
   enc readclock REF | listblocks REF | listblocksoftype REF TYPE | blockinfo REF TYPE NUMBER
   enc szl REF ID INDEX | szlnext REF SEQUENCE | dbread REF DB START SIZE
@@ -256,6 +273,100 @@ private def runEncode (parts : List String) : String :=
       encoded (S7.encodeDbRead (UInt16.ofNat r) { dbNumber := UInt16.ofNat db, start, size })
     | _, _, _, _ => "reject"
   | _ => "reject"
+
+private def wordLen (code : String) : Option DataTypes.WordLen :=
+  [.bit, .byte, .char, .word, .int, .dword, .dint, .real, .counter, .timer, .counter200, .timer200].find?
+    fun w => toString w.code == code
+
+private def intList (text : String) : Option (List Int) :=
+  if text == "-" then some [] else (text.splitOn ",").mapM String.toInt?
+
+private def textOf (hex : String) : Option (List Char) :=
+  ((fromHex hex).bind String.fromUTF8?).map String.toList
+
+private def textHex (text : List Char) : String :=
+  if text.isEmpty then "-" else toHex (String.ofList text).toUTF8
+
+private def loadedText (tags : Option (List TagLoad.LoadedTag)) : String :=
+  match tags with
+  | some tags => verdict (tags.map fun t =>
+      s!"{textHex t.name}:{t.db}:{t.offset}:{textHex t.datatype}:{t.bit}:{t.count}:{t.lid}:{t.crc}")
+  | none => "reject"
+
+private def jsonField (text : String) : Option TagLoad.Field :=
+  match text.toList with
+  | '#' :: number => ((String.ofList number).toInt?).map .num
+  | _ => (textOf text).map .text
+
+private partial def elements : Nat → List String → Option (List TagLoad.Element × List String)
+  | 0, rest => some ([], rest)
+  | n + 1, token :: rest => do
+    let tag :: text :: count :: attributes := token.splitOn ":" | none
+    let attributes ← attributes.mapM fun a => do
+      let [key, value] := a.splitOn "=" | none
+      pure (← textOf key, ← textOf value)
+    let (children, rest) ← elements (← count.toNat?) rest
+    let (siblings, rest) ← elements n rest
+    pure (.mk (← textOf tag) attributes (← textOf text) children :: siblings, rest)
+  | _ + 1, [] => none
+
+/-- The kinds for python-snap7's rate limiter, low-level data types, whole blocks and tag lists. -/
+private def runHelpers (parts : List String) : Option String :=
+  match parts with
+  | ["ratelimit", period, algorithm, blocks, start, times] => do
+    let algorithm ← if algorithm == "fixed" then some RateLimiter.Algorithm.fixed
+      else algorithm.toNat?.map .tokenBucket
+    let config : RateLimiter.Config := { period := ← period.toNat?, algorithm, blocks := blocks == "1" }
+    let step := fun (state, delays) now =>
+      let (delay, state) := RateLimiter.reserve config state now
+      (state, (match delay with | some d => toString d | none => "x") :: delays)
+    let (_, delays) := (← intList times).foldl step (RateLimiter.start config (← start.toInt?), [])
+    pure (verdict [",".intercalate delays.reverse])
+  | ["dtaddress", area, db, start, wl, count] => do
+    pure (verdict [bytesHex (← DataTypes.encodeAddress (UInt8.ofNat (← area.toNat?)) (← db.toInt?) (← start.toInt?)
+      (← wordLen wl) (← count.toInt?))])
+  | ["dtencode", wl, values] => do
+    pure (verdict [bytesHex (← DataTypes.encodeData (← wordLen wl) (← intList values))])
+  | ["dtdecode", wl, count, hex] => do
+    let values ← DataTypes.decodeData (← wordLen wl) (← count.toNat?) (← fromHex hex).toList
+    pure (verdict [if values.isEmpty then "-" else ",".intercalate (values.map toString)])
+  | ["dtparse", hex] => do
+    let (area, db, offset) ← DataTypes.parseAddress (← textOf hex)
+    let area := match area with | .db => "DB" | .mk => "MK" | .pe => "PE" | .pa => "PA"
+    pure (verdict [area, toString db, toString offset])
+  | ["wholeblock", hex] => do
+    let i ← WholeBlock.blockInfo (← fromHex hex).toList
+    let date (d : WholeBlock.Date) := s!"{d.year}/{d.month}/{d.day}"
+    pure (verdict ([i.flags.toNat, i.language.toNat, i.subType.toNat, i.number, i.loadSize, i.mc7Size, i.localData,
+      i.sbbLength].map toString ++ [date i.codeDate, date i.interfaceDate, bytesHex i.author, bytesHex i.family,
+      bytesHex i.name]))
+  | "tagscsv" :: rows => do
+    let rows ← rows.mapM fun row => do
+      match ← (row.splitOn ":").mapM textOf with
+      | [tag, db, offset, type] => pure ({ tag, db, offset, type } : TagLoad.Row)
+      | [tag, db, offset, type, bit] => pure { tag, db, offset, type, bit := some bit }
+      | _ => none
+    pure (loadedText (TagLoad.loadCsv rows))
+  | "tagsjson" :: items => do
+    let items ← items.mapM fun item => do
+      let name :: db :: offset :: type :: bit := item.splitOn ":" | none
+      let bit ← match bit with
+        | [] => pure none
+        | [b] => (jsonField b).map some
+        | _ => none
+      pure ({ name := ← textOf name, db := ← jsonField db, offset := ← jsonField offset, type := ← textOf type
+              bit } : TagLoad.Item)
+    pure (loadedText (TagLoad.loadJson items))
+  | "tagsbrowse" :: variables => do
+    let variables ← variables.mapM fun v => do
+      let [name, lid, crc, db, offset, type, count] := v.splitOn ":" | none
+      pure ({ name := ← textOf name, lid := ← lid.toInt?, crc := ← crc.toInt?, db := ← db.toInt?
+              offset := ← offset.toInt?, datatype := ← textOf type, count := ← count.toInt? } : TagLoad.Variable)
+    pure (loadedText (TagLoad.fromBrowse variables))
+  | "tagsxml" :: tokens => do
+    let ([root], []) ← elements 1 tokens | none
+    pure (loadedText (TagLoad.loadTia root))
+  | _ => none
 
 private def run (line : String) : String :=
   let parts := (line.splitOn " ").filter (· != "")
@@ -678,7 +789,7 @@ private def run (line : String) : String :=
       | .ok a => verdict [toString a.pduRef, toString a.sequence, toString a.errorCode]
       | .error _ => "reject"
     | none => "reject"
-  | _ => "reject"
+  | parts => (runHelpers parts).getD "reject"
 
 def main : IO UInt32 := do
   let stdin ← IO.getStdin

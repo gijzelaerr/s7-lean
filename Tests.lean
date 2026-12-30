@@ -1066,6 +1066,65 @@ def testTagAddress : IO Unit := do
     "a # after a type in upper case starts a comment"
 
 /-- LOGO! VM addresses: what python-snap7's parse_address and Logo.read() return. -/
+def testRateLimiter : IO Unit := do
+  let waits (c : RateLimiter.Config) (times : List Int) := (times.foldl (fun (s, acc) now =>
+    let (delay, s) := RateLimiter.reserve c s now
+    (s, acc ++ [delay])) (RateLimiter.start c 0, [])).2
+  check (waits ⟨10, .fixed, true⟩ [0, 0, 0, 40] == [some 0, some 10, some 20, some 0]) "fixed rate waits"
+  check (waits ⟨10, .fixed, false⟩ [0, 5, 10] == [some 0, none, some 0]) "fixed rate refusals"
+  check (waits ⟨10, .tokenBucket 2, true⟩ [0, 0, 0, 0] == [some 0, some 0, some 10, some 20]) "token bucket waits"
+  check (waits ⟨10, .tokenBucket 2, false⟩ [0, 0, 0, 10] == [some 0, some 0, none, some 0]) "token bucket refusals"
+
+def testDataTypes : IO Unit := do
+  check (DataTypes.encodeAddress 0x84 1 10 .word 2 == some [0x12, 0x0A, 0x10, 4, 0, 2, 0, 1, 0x84, 0, 0, 80])
+    "DB word address"
+  check (DataTypes.encodeAddress 0x1D 7 5 .timer 1 == some [0x12, 0x0A, 0x10, 0x1D, 0, 1, 0, 0, 0x1D, 0, 0, 5])
+    "timers are addressed by number, without a DB number"
+  check (DataTypes.encodeAddress 0x84 1 0x1FFFFF .word 1 == none) "range past the address field accepted"
+  check (DataTypes.encodeAddress 0x84 1 0x1FFFFF .byte 1).isSome "last byte refused"
+  check (DataTypes.encodeData .int [-1, 258] == some [0xFF, 0xFF, 1, 2]) "INT values"
+  check (DataTypes.encodeData .int [32768] == none) "INT out of range accepted"
+  check (DataTypes.encodeData .word [0x12345] == some [0x23, 0x45]) "WORD is cut to its size"
+  check (DataTypes.decodeData .dint 1 [0xFF, 0xFF, 0xFF, 0xFE] == some [-2]) "DINT value"
+  check (DataTypes.decodeData .dint 1 [0xFF, 0xFF, 0xFF] == none) "short DINT accepted"
+  check (DataTypes.parseAddress "db12.dbx10.7".toList == some (.db, 12, 87)) "DB bit address text"
+  check (DataTypes.parseAddress "I0.8".toList == none) "bit 8 accepted"
+
+def testWholeBlock : IO Unit := do
+  let block := WholeBlock.encodeBlock
+    { flags := 1, language := 5, subType := 10, number := 7, codeDays := 60, interfaceDays := 366, sbbLength := 2
+      localData := 3, mc7Size := 4, body := [1, 2, 3, 4, 5, 6], author := "AUTHOR  ".toUTF8.toList
+      family := "FAMILY  ".toUTF8.toList, name := "NAME    ".toUTF8.toList }
+  match WholeBlock.blockInfo block with
+  | some i =>
+    check (i.number == 7 && i.loadSize == 98 && i.mc7Size == 4) "whole block sizes"
+    check (i.codeDate == ⟨1984, 3, 1⟩ && i.interfaceDate == ⟨1985, 1, 1⟩) "whole block dates"
+    check (i.name == "NAME    ".toUTF8.toList) "whole block name"
+  | none => throw <| IO.userError "whole block refused"
+  check (WholeBlock.blockInfo (block ++ [0]) == none) "whole block with a wrong size accepted"
+  check (WholeBlock.dayDate 65535 == ⟨2163, 6, 6⟩) "last block date"
+  check (WholeBlock.transferSize 0 0 == 65536 && WholeBlock.transferSize 0 20 == 20 && WholeBlock.transferSize 8 20 == 8)
+    "size of a data block"
+
+def testTagLoad : IO Unit := do
+  let row (tag db offset type : String) (bit : Option String := none) : TagLoad.Row :=
+    { tag := tag.toList, db := db.toList, offset := offset.toList, type := type.toList, bit := bit.map String.toList }
+  let names (tags : Option (List TagLoad.LoadedTag)) := tags.map fun ts =>
+    ts.map fun t => (String.ofList t.name, t.db, t.offset, String.ofList t.datatype, t.bit)
+  check (names (TagLoad.loadCsv [row "run " "1" "0.3" "BOOL", row "speed" "1" "2" "INT" "", row "on" "2" "4" "BOOL" "5",
+    row "run" "3" "1.1" "BOOL" "0"]) == some [("run", 3, 1, "BOOL", 1), ("speed", 1, 2, "INT", 0), ("on", 2, 4, "BOOL", 5)])
+    "CSV tag list"
+  check (names (TagLoad.loadCsv [row "run" "1" "0.8" "BOOL"]) == none) "CSV BOOL bit 8 accepted"
+  check (names (TagLoad.loadJson [⟨"a".toList, .num 1, .num 4, "INT".toList, none⟩]) == some [("a", 1, 4, "INT", 0)])
+    "JSON tag list"
+  check (names (TagLoad.fromBrowse [{ offset := 2 }, { name := "x".toList, db := 9 }]) == some [("x", 9, 0, "BYTE", 0)])
+    "browsed variables"
+  let member (name type offset : String) : TagLoad.Element := .mk "{ns}Member".toList
+    [("Name".toList, name.toList), ("Datatype".toList, type.toList), ("Offset".toList, offset.toList)] [] []
+  let list : TagLoad.Element := .mk "AttributeList".toList [] [] [.mk "Number".toList [] "12".toList []]
+  check (names (TagLoad.loadTia (.mk "Document".toList [] [] [list, member "t" "Time_Of_Day" "4", member "b" "Bool" "8.2",
+    member "" "Int" "x"])) == some [("t", 12, 4, "TOD", 0), ("b", 12, 8, "BOOL", 2)]) "TIA Portal tag list"
+
 def testLogo : IO Unit := do
   let parse (s : String) := (Logo.parseVm s.toList).toOption
   check (parse "V10" == some ⟨.byte, 10⟩) "byte"
@@ -1306,6 +1365,10 @@ def main : IO Unit := do
   DbLayoutConformance.validate
   testTagAddress
   testLogo
+  testRateLimiter
+  testDataTypes
+  testWholeBlock
+  testTagLoad
   testPartner
   testPpi
   testDiscovery

@@ -106,6 +106,14 @@ The toolchain is pinned in `lean-toolchain`. Do not upgrade it incidentally.
   data-frame reassembly, disconnect) on the bytes one client sends, with reassembly and confirmation proofs.
 - `LeanS7/SzlRecords.lean`: python-snap7's typed SZL getters (`snap7.szl`: CPU info, CPU state, CP info, order code,
   protection) with read-back, firmware-record and server-agreement proofs; not used by the client.
+- `LeanS7/RateLimiter.lean`: python-snap7's request rate limiter (`RequestRateLimiter`) in whole ticks, with spacing,
+  burst and no-refusal proofs; not used by the client.
+- `LeanS7/DataTypes.lean`: python-snap7's `S7DataTypes` (address ranges, item addresses, elements by word length and
+  `parse_address`) with round-trip proofs; not used by the client.
+- `LeanS7/WholeBlock.lean`: block info read from a whole uploaded block (`get_pg_block_info`) and the size `db_get` takes,
+  with field-place and size proofs; not used by the client.
+- `LeanS7/TagLoad.lean`: python-snap7's tag loaders on parsed CSV rows, JSON values, browse results and TIA Portal XML
+  elements, with proofs of what a list of tags loads as; not used by the client.
 - `LeanS7/Framing.lean`: cutting the bytes a socket delivers into TPKT frames and whole S7 PDUs; `Transport` runs it on
   TCP.
 - `LeanS7/FramingAssurance.lean`: proofs that a returned PDU is that of consecutive frames of the stream, and that such
