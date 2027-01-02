@@ -28,7 +28,7 @@ s7-lean-cli --host HOST [--port N] [--rack N] [--slot N] [--timeout-ms N] [--all
 
 Options come before the command; the first word that is not an option starts the
 command. Every numeric option and argument is a nonnegative integer in decimal or with
-a `0x` prefix in hexadecimal. A command is the same words in every port; no port adds
+a `0x` prefix in hexadecimal. A DB number above 65535 is refused, not wrapped around. A command is the same words in every port; no port adds
 aliases for them.
 
 With no arguments, or with `--help` or `-h` anywhere, the tool prints the usage text on

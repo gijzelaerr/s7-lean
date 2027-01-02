@@ -63,6 +63,12 @@ private def natArg (label text : String) : IO Nat := do
   | some value => pure value
   | none => failWith s!"{label} must be a nonnegative integer, got '{text}'"
 
+/-- A DB number; one above 65535 would wrap around to another data block. -/
+private def dbArg (text : String) : IO UInt16 := do
+  let number ← natArg "DB" text
+  if number < 2 ^ 16 then pure (UInt16.ofNat number)
+  else failWith s!"DB must be at most 65535, got '{text}'"
+
 private def endpointOfString (host : String) : Transport.Endpoint :=
   match IPv4Addr.ofString host with
   | some address => .ipv4 address
@@ -230,7 +236,7 @@ private def runCommand (client : Client) (reconnect : IO Client) : List String �
       | failWith s!"unknown area '{areaText}' (use db i q m, or c t START COUNT)"
     let (dbNumber, rest) ← if area == .dataBlocks then
         match rest with
-        | db :: rest => pure ((← natArg "DB" db), rest)
+        | db :: rest => pure ((← dbArg db), rest)
         | [] => failWith usage
       else pure (0, rest)
     let (start, spec) ← match rest with
@@ -238,18 +244,18 @@ private def runCommand (client : Client) (reconnect : IO Client) : List String �
       | [] => failWith usage
     match spec with
     | [size] =>
-      let data ← client.readArea area (UInt16.ofNat dbNumber) start (← natArg "SIZE" size)
+      let data ← client.readArea area dbNumber start (← natArg "SIZE" size)
       IO.println (toHex data)
     | ["--as", type] =>
       let some size := typeSize type | failWith s!"unknown type '{type}'"
-      let data ← client.readArea area (UInt16.ofNat dbNumber) start size
+      let data ← client.readArea area dbNumber start size
       IO.println (← showValue type data)
     | _ => failWith usage
   | "write" :: areaText :: rest => do
     let some area := areaOf areaText | failWith s!"unknown area '{areaText}' (use db i q m)"
     let (dbNumber, rest) ← if area == .dataBlocks then
         match rest with
-        | db :: rest => pure ((← natArg "DB" db), rest)
+        | db :: rest => pure ((← dbArg db), rest)
         | [] => failWith usage
       else pure (0, rest)
     let (start, spec) ← match rest with
@@ -259,7 +265,7 @@ private def runCommand (client : Client) (reconnect : IO Client) : List String �
       | [hex] => fromHex hex
       | ["--as", type, value] => encodeValue type value
       | _ => failWith usage
-    client.writeArea area (UInt16.ofNat dbNumber) start payload
+    client.writeArea area dbNumber start payload
     IO.println s!"wrote {payload.size} byte(s); the controller acknowledged the write"
   | ["info"] => do
     -- Each part on its own: a CPU 315-2 DP refuses the CPU information (SZL 0x001C) but
