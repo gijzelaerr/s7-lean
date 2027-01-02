@@ -136,6 +136,21 @@ def main() -> int:
             counters[2:4] == b"\x00\x01", "refused counter write left memory unchanged"
         )
 
+        # A DB number over 16 bits is refused, not wrapped around: 65537 would be DB 1.
+        before = bytes(database)
+        for command in (
+            ("read", "db", "65537", "0", "8"),
+            ("read", "db", "65537", "0", "--as", "u16"),
+            ("--allow-write", "write", "db", "65537", "10", "deadbeef"),
+        ):
+            result = run(port, *command)
+            expect(
+                result.returncode != 0 and "at most 65535" in result.stderr,
+                f"DB number out of range {command}",
+                result,
+            )
+        expect(database == before, "refused DB number left memory unchanged")
+
         # Every mutating command is refused locally, before any controller access.
         for command in (
             ("write", "db", "1", "10", "deadbeef"),
